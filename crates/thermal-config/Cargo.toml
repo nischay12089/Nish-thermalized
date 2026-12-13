@@ -1,0 +1,13 @@
+[package]
+name = "thermal-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "thermal_config"
+path = "src/lib.rs"
+
+[dependencies]
+thermal-ffi = { path = "../thermal-ffi" }
+thermal-types = { path = "../thermal-types" }
