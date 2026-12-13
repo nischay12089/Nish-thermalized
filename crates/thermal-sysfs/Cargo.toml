@@ -1,0 +1,13 @@
+[package]
+name = "thermal-sysfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "thermal_sysfs"
+path = "src/lib.rs"
+
+[dependencies]
+thermal-ffi = { path = "../thermal-ffi" }
+thermal-types = { path = "../thermal-types" }
