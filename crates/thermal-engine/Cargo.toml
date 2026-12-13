@@ -1,0 +1,15 @@
+[package]
+name = "thermal-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "thermal_engine"
+path = "src/lib.rs"
+
+[dependencies]
+thermal-ffi = { path = "../thermal-ffi" }
+thermal-types = { path = "../thermal-types" }
+thermal-config = { path = "../thermal-config" }
+thermal-sysfs = { path = "../thermal-sysfs" }
