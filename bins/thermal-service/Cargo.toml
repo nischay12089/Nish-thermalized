@@ -5,7 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "android.hardware.thermal-service.qti"
+# rustc rejects dots in a crate name; the artifact is installed as android.hardware.thermal-service.qti
+name = "thermal_service_qti"
 path = "src/main.rs"
 
 [dependencies]

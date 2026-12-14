@@ -1,5 +1,5 @@
 //! Entrypoint for `/vendor/bin/hw/android.hardware.thermal-service.qti`
-//! (POCO F7 `onyx` / SM8735 running ColorOS 17).
+//! (installed from the `thermal_service_qti` build artifact).
 //!
 //! Supports both normal init-managed AIDL HAL daemon mode (no flags) and safe
 //! live pre-flight diagnostic mode (`--self-test` / `--dump-status`).
@@ -48,13 +48,13 @@ fn main() {
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!(
-            "android.hardware.thermal-service.qti {} (POCO F7 onyx / ColorOS 17)",
+            "android.hardware.thermal-service.qti {} (ColorOS 17)",
             env!("CARGO_PKG_VERSION")
         );
         return;
     }
 
-    tlog_info!("Starting android.hardware.thermal-service.qti (POCO F7 onyx / SM8735 / ColorOS 17)...");
+    tlog_info!("Starting android.hardware.thermal-service.qti...");
 
     if let Err(err) = register_and_join_binder_service() {
         tlog_err!("Fatal error in android.hardware.thermal-service.qti: {err}");
