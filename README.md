@@ -173,6 +173,37 @@ tiers stay in the config files.
 switching, `thermal_message` nodes, actuators, client sockets, charging, brightness, SELinux) to its ColorOS 17
 counterpart, with what is done, what is only code, and what is not ported.
 
+### scene.json (foreground app -> sconfig)
+
+The app lists live in `deploy/scene.json`, not in the code. Install it as `/vendor/etc/scene.json` (label
+`u:object_r:vendor_configs_file:s0`, mode 0644, like the other `/vendor/etc` configs). The binary carries a copy of the
+same file, so a missing or broken file never leaves the engine without a classifier.
+
+```json
+{
+  "version": 1,
+  "idle":        {"sconfig": 0, "performance": 50, "battery_saver": 500},
+  "cold_charge": {"sconfig": 27, "below_dc": 150},
+  "scenes": [
+    {"name": "genshin", "sconfig": 19, "optimize": 20, "battery_saver": 501, "keywords": ["genshin", "hk4e"]},
+    {"name": "video",   "sconfig": 11, "performance": 61, "packages": ["com.example.player"], "keywords": ["netflix"]}
+  ]
+}
+```
+
+- `scenes` are tried in order and the first match wins; nothing matching gives `idle`.
+- `packages` match the whole package name (case-sensitive; a `:service` process suffix is ignored). `keywords` are
+  lowercase substrings of the lowercased package. A scene needs at least one of them.
+- `sconfig` is the plain sconfig id (the numbers in the sconfig table above). The optional `performance`, `optimize`
+  (Game Turbo optimisation on, `persist.vendor.nish.game_optimize`) and `battery_saver` ids replace it in that state;
+  priority is battery saver, then optimize, then performance.
+- `cold_charge`: screen off, charger online and battery below `below_dc` (tenths of degC) gives that sconfig.
+- Unknown keys (`name`, `_comment`) are ignored. The file must be under 1 MiB, `version` must be 1.
+- The file is checked every scene refresh and re-read when its mtime changes, so an edit takes effect without a restart
+  (change the mtime if you replace it with the same timestamp). An invalid edit is logged (`ignoring /vendor/etc/scene.json: ...`
+  in logcat, tag `thermal_hal`) and the previous table stays; deleting the file returns to the built-in table.
+- The built-in copy is `deploy/scene.json` at build time, so edit that file and rebuild to change the fallback.
+
 ## Layout
 
 ```
@@ -225,6 +256,7 @@ Install the binary as `/vendor/bin/hw/android.hardware.thermal-service.qti` and 
   Append `deploy/thermal_clients_sepolicy.cil` to `/vendor/etc/selinux/vendor_sepolicy.cil` (init compiles it at boot)
   so they may connect to `mi_thermald` as well. Test-compile first: a CIL error stops the boot.
 - Remove `mi_thermald`, `thermal-engine-v2` and their rc files, or two services will fight over the same nodes.
+- Install `deploy/scene.json` as `/vendor/etc/scene.json` (see [scene.json](#scenejson-foreground-app---sconfig)); it is optional, the binary has a built-in copy.
 
 Check it on the device:
 

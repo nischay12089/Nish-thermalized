@@ -28,14 +28,20 @@ On HyperOS the framework chooses the scenario and `mi_thermald` follows it. On C
 
 | Input | ColorOS source | Used for | Status |
 |---|---|---|---|
-| Screen state | `thermal_message/screen_state` | screen off + charger → `charge` (27) | done |
-| Charger online | `thermal_message/usb_online` (unreadable counts as online, like mi_thermald) | `charge` when idle on the charger | done |
+| Screen state | `thermal_message/screen_state` | screen off -> `normal`/`per-normal` (HyperOS: every foreground row needs the screen on); `charge` (27) only when also charging with the battery below 15 C | done (the 15 C row is inferred from `MiuiBatteryIntelligence`, battery `temp` is readable by root, not checked from the `mi_thermald` domain) |
+| Charger online | `thermal_message/usb_online` (unreadable counts as online, like mi_thermald) | no longer selects a profile; it still gates the `sic` charge-current rules inside the engine | done |
 | Power mode | `settings_system.xml`: `high_performance_mode_on`, `super_powersave_mode_state`, `super_endurance_mode_state`; `settings_global.xml`: `low_power` (re-read only when mtime changes; plain XML and ABX both parsed) | `per-*` (high performance), `hp-*` (battery saver / super saver) variants | code only |
 | Foreground app | `/dev/cpuset/top-app/cgroup.procs` → `/proc/<pid>/cmdline`; fallback `/proc/oplus_power/top_process` | benchmark → `nolimits`, Genshin → `yuanshen`, Star Rail → `xingtie`, other games → `mgame`, camera → `camera`, calls → `phone`/`videochat`, maps → `navigation`, video → `video` | done for camera (see §8); the `oplus_power` fallback is denied by SELinux |
 | External `sconfig` write | `thermal_message/sconfig` changed by anyone but us | honoured until the foreground app changes | code only |
 | Property override | `persist.vendor.nish.power_mode` (`high`/`low`/`super`/`balanced`) | testing | code only |
 
-Limits: the app lists in `classify_scenario` are package-name substrings, so an unlisted game falls to the idle
+Scene rules now follow HyperOS' own PowerKeeper table (see [HYPEROS_RE.md](HYPEROS_RE.md)): exact package lists, screen-off and
+performance-mode collapsing, and `persist.vendor.nish.game_optimize` for Game Turbo's tgame switch. The substring rules remain as a fallback.
+
+The package lists and scene ids are data: `/vendor/etc/scene.json` (default `deploy/scene.json`, compiled in as the fallback). It is re-read when its
+mtime changes, a broken file is logged and ignored. Schema and editing notes are in the README section "scene.json".
+
+Limits: a game missing from both lists falls to the idle
 profile. ColorOS' own scene engine (`horae`) is not read; its decisions are not exposed on any interface I found.
 
 ## 3. Kernel nodes and actuators

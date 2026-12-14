@@ -13,3 +13,4 @@ thermal-ffi = { path = "../thermal-ffi" }
 thermal-types = { path = "../thermal-types" }
 thermal-config = { path = "../thermal-config" }
 thermal-sysfs = { path = "../thermal-sysfs" }
+serde_json = "1"

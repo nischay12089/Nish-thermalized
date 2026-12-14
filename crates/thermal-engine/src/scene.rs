@@ -12,11 +12,13 @@
 //! - Honors explicit `/sys/class/thermal/thermal_message/sconfig` writes from external
 //!   daemons/scripts while keeping `/sys/class/thermal/thermal_message/sconfig` updated.
 
+use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use thermal_ffi::get_system_property;
+use serde_json::Value;
+use thermal_ffi::{get_system_property, tlog_err, tlog_info, tlog_warn};
 use thermal_sysfs::read_int_file;
 use thermal_types::{PowerMode, SconfigId};
 
@@ -43,6 +45,10 @@ pub struct ColorOsSceneManager {
     /// our own sync writes from an external override write.
     last_written_sconfig: Option<i32>,
     external_override: Option<(SconfigId, String)>, // (override_id, foreground_pkg_at_override)
+
+    scene: SceneConfig,
+    scene_path: PathBuf,
+    scene_mtime: Option<SystemTime>,
 }
 
 impl Default for ColorOsSceneManager {
@@ -68,6 +74,31 @@ impl ColorOsSceneManager {
             cached_super_save: false,
             last_written_sconfig: None,
             external_override: None,
+            scene: SceneConfig::builtin(),
+            scene_path: PathBuf::from(SCENE_JSON_PATH),
+            scene_mtime: None,
+        }
+    }
+
+    /// Re-reads `scene.json` when its mtime changes. A missing file means the built-in copy; an invalid
+    /// one is logged and the previous good table stays in force.
+    fn reload_scene_config(&mut self) {
+        let mtime = fs::metadata(&self.scene_path).and_then(|m| m.modified()).ok();
+        if mtime == self.scene_mtime {
+            return;
+        }
+        self.scene_mtime = mtime;
+        if mtime.is_none() {
+            tlog_info!("{} gone, using the built-in scene table", self.scene_path.display());
+            self.scene = SceneConfig::builtin();
+            return;
+        }
+        match SceneConfig::load(&self.scene_path) {
+            Ok(cfg) => {
+                tlog_info!("loaded {}", self.scene_path.display());
+                self.scene = cfg;
+            }
+            Err(e) => tlog_warn!("ignoring {}: {e}", self.scene_path.display()),
         }
     }
 
@@ -94,6 +125,7 @@ impl ColorOsSceneManager {
             read_int_file(Path::new("/sys/class/thermal/thermal_message/cpu_nolimit_temp"))
                 .unwrap_or(0);
 
+        self.reload_scene_config();
         let new_pm = self.detect_coloros_power_mode();
         let fg_pkg = detect_foreground_package();
 
@@ -122,7 +154,14 @@ impl ColorOsSceneManager {
         let desired_sc = if let Some((ovr, _)) = self.external_override {
             ovr
         } else {
-            classify_scenario(&self.foreground_pkg, new_pm, self.usb_online, self.screen_on)
+            self.scene.classify(
+                &self.foreground_pkg,
+                new_pm,
+                self.usb_online,
+                self.screen_on,
+                game_optimize_setting(),
+                read_int_file(Path::new("/sys/class/power_supply/battery/temp")),
+            )
         };
 
         if force_initial || desired_sc != self.active_sconfig || new_pm != self.power_mode {
@@ -293,131 +332,169 @@ fn is_app_package(pkg: &str) -> bool {
     )
 }
 
-/// Classifies ColorOS foreground package + power mode + hardware state into the
-/// optimal Xiaomi `SconfigId`.
-pub fn classify_scenario(
-    pkg: &str,
-    power_mode: PowerMode,
-    usb_online: bool,
-    screen_on: bool,
-) -> SconfigId {
-    let p = pkg.to_ascii_lowercase();
-    let is_low = matches!(power_mode, PowerMode::LowPower | PowerMode::SuperEndurance);
-    let is_high = power_mode == PowerMode::HighPerformance;
+const SCENE_JSON_PATH: &str = "/vendor/etc/scene.json";
+const SCENE_JSON_MAX_BYTES: usize = 1 << 20;
+const BUILTIN_SCENE_JSON: &str = include_str!("../../../deploy/scene.json");
 
-    if !screen_on && usb_online {
-        return SconfigId::CHARGE;
-    }
+/// `persist.vendor.nish.game_optimize`: HyperOS' "key_is_enable_optimize_game" (Game Turbo performance
+/// optimisation). `1` = tgame family, `0` = mgame, `auto` = follow performance mode like HyperOS' unset default.
+/// shortcut: HyperOS leaves it unset (off) on a fresh phone; the port defaults it on, flip if parity is wanted.
+const DEFAULT_GAME_OPTIMIZE: Option<bool> = Some(true);
 
-    // Benchmarks -> NoLimits + Dynamic TTJ
-    if ["antutu", "geekbench", "3dmark", "gfxbench", "burnout", "cpdth"]
-        .iter()
-        .any(|k| p.contains(k))
-    {
-        return SconfigId::NOLIMITS;
+fn game_optimize_setting() -> Option<bool> {
+    match get_system_property("persist.vendor.nish.game_optimize").as_deref() {
+        Some("1" | "on" | "true") => Some(true),
+        Some("0" | "off" | "false") => Some(false),
+        Some("auto") => None,
+        _ => DEFAULT_GAME_OPTIMIZE,
     }
+}
 
-    // Genshin Impact / Honkai Star Rail
-    if ["genshin", "yuanshen", "hk4e"].iter().any(|k| p.contains(k)) {
-        return if is_low { SconfigId::HP_MGAME } else { SconfigId::YUANSHEN };
-    }
-    if ["hkrpg", "starrail", "xingtie"].iter().any(|k| p.contains(k)) {
-        return if is_low { SconfigId::HP_MGAME } else { SconfigId::XINGTIE };
-    }
+/// One scene id plus the variants chosen by power mode and the Game Turbo switch.
+struct Variant {
+    scene: i32,
+    performance: Option<i32>,
+    optimize: Option<i32>,
+    battery_saver: Option<i32>,
+}
 
-    // Heavy / Competitive Games
-    if [
-        "com.pubg",
-        "bgmi",
-        "garena.game",
-        "freefire",
-        "tencent.tmgp",
-        "tencent.ig",
-        "activision",
-        "callofduty",
-        "mobile.legends",
-        "epicgames.fortnite",
-        "mojang.minecraft",
-        "roblox",
-        "kurogame",
-        "wuthering",
-        "valorant",
-        "arknights",
-        "apexlegends",
-        "carxtech",
-    ]
-    .iter()
-    .any(|k| p.contains(k))
-    {
-        return if is_low { SconfigId::HP_MGAME } else { SconfigId::MGAME };
-    }
-
-    // Camera
-    if ["oplus.camera", "android.camera", "snapcam", "googlecamera", "gcam"]
-        .iter()
-        .any(|k| p.contains(k))
-    {
-        return SconfigId::CAMERA;
-    }
-
-    // Voice / Video Call
-    if ["incallui", "google.android.dialer", "android.phone"]
-        .iter()
-        .any(|k| p.contains(k))
-    {
-        return SconfigId::PHONE;
-    }
-    if ["zoom.videomeetings", "apps.meetings", "microsoft.teams"]
-        .iter()
-        .any(|k| p.contains(k))
-    {
-        return SconfigId::VIDEOCHAT;
-    }
-
-    // Navigation
-    if ["apps.maps", "waze", "autonavi", "baidumap"]
-        .iter()
-        .any(|k| p.contains(k))
-    {
-        return if is_high {
-            SconfigId::PER_NAVIGATION
-        } else {
-            SconfigId::NAVIGATION
+impl Variant {
+    fn parse(o: &Value, what: &str) -> Result<Self, String> {
+        let id = |key: &str| -> Result<Option<i32>, String> {
+            match o.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => match v.as_i64() {
+                    Some(n @ 0..=9999) => Ok(Some(n as i32)),
+                    _ => Err(format!("{what}: '{key}' must be an integer 0..9999")),
+                },
+            }
         };
+        Ok(Self {
+            scene: id("sconfig")?.ok_or_else(|| format!("{what}: missing 'sconfig'"))?,
+            performance: id("performance")?,
+            optimize: id("optimize")?,
+            battery_saver: id("battery_saver")?,
+        })
     }
 
-    // Video & Streaming
-    if [
-        "android.youtube",
-        "netflix",
-        "primevideo",
-        "hotstar",
-        "disney",
-        "bilibili",
-        "zhiliaoapp.musically",
-        "ss.android.ugc",
-        "videolan.vlc",
-        "mxtech.videoplayer",
-    ]
-    .iter()
-    .any(|k| p.contains(k))
-    {
-        return if is_high {
-            SconfigId::PER_VIDEO
-        } else {
-            SconfigId::VIDEO
+    /// Precedence battery saver > Game Turbo optimisation > performance mode > base scene.
+    fn pick(&self, perf: bool, saver: bool, optimize: bool) -> i32 {
+        saver.then_some(self.battery_saver).flatten()
+            .or(optimize.then_some(self.optimize).flatten())
+            .or(perf.then_some(self.performance).flatten())
+            .unwrap_or(self.scene)
+    }
+}
+
+struct Rule {
+    variant: Variant,
+    exact: HashSet<String>,
+    contains: Vec<String>,
+}
+
+/// The foreground-package classifier loaded from `scene.json` (schema in README.md).
+pub struct SceneConfig {
+    idle: Variant,
+    cold_charge: Option<(i32, i32)>, // (scene, battery temp below this, tenths of degC)
+    rules: Vec<Rule>,
+}
+
+impl SceneConfig {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        if text.len() > SCENE_JSON_MAX_BYTES {
+            return Err("larger than 1 MiB".into());
+        }
+        let root: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        if root.get("version").and_then(Value::as_i64) != Some(1) {
+            return Err("'version' must be 1".into());
+        }
+        let strings = |v: &Value, what: &str| -> Result<Vec<String>, String> {
+            v.as_array()
+                .ok_or_else(|| format!("{what} must be an array"))?
+                .iter()
+                .map(|s| s.as_str().map(str::to_owned).ok_or_else(|| format!("{what} must hold strings")))
+                .collect()
         };
+        let idle = Variant::parse(root.get("idle").ok_or("missing 'idle'")?, "idle")?;
+        let cold_charge = match root.get("cold_charge") {
+            None => None,
+            Some(o) => Some((
+                Variant::parse(o, "cold_charge")?.scene,
+                o.get("below_dc").and_then(Value::as_i64).ok_or("cold_charge: missing 'below_dc'")? as i32,
+            )),
+        };
+        let mut rules = Vec::new();
+        for (i, r) in root.get("scenes").and_then(Value::as_array).ok_or("missing 'scenes'")?.iter().enumerate() {
+            let name = r.get("name").and_then(Value::as_str).unwrap_or("?");
+            let what = format!("scene {i} ({name})");
+            let variant = Variant::parse(r, &what)?;
+            let exact: HashSet<String> =
+                strings(r.get("packages").unwrap_or(&Value::Array(vec![])), &format!("{what} 'packages'"))?.into_iter().collect();
+            let contains: Vec<String> = strings(r.get("keywords").unwrap_or(&Value::Array(vec![])), &format!("{what} 'keywords'"))?
+                .iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect();
+            if exact.is_empty() && contains.is_empty() {
+                return Err(format!("{what}: needs 'packages' or 'keywords'"));
+            }
+            rules.push(Rule { variant, exact, contains });
+        }
+        Ok(Self { idle, cold_charge, rules })
     }
 
-    // Idle / General Apps
-    if is_low {
-        SconfigId::HP_NORMAL
-    } else if is_high {
-        SconfigId::PER_NORMAL
-    } else if usb_online {
-        SconfigId::CHARGE
-    } else {
-        SconfigId::NORMAL
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        Self::parse(&text)
+    }
+
+    /// The copy of `deploy/scene.json` compiled into the binary. Never panics: if even that fails to
+    /// parse, the engine runs with no rules (everything classifies as the idle scene).
+    pub fn builtin() -> Self {
+        Self::parse(BUILTIN_SCENE_JSON).unwrap_or_else(|e| {
+            tlog_err!("built-in scene.json is invalid ({e}); no app rules");
+            Self {
+                idle: Variant { scene: 0, performance: Some(50), optimize: None, battery_saver: Some(500) },
+                cold_charge: None,
+                rules: Vec::new(),
+            }
+        })
+    }
+
+    /// Maps the ColorOS foreground package and state onto the `sconfig` HyperOS' PowerKeeper would write.
+    ///
+    /// Follows `/odm/etc/setting.xml` (scene tree) plus `SwitchProcessor.mapToThermalId`; see docs/HYPEROS_RE.md.
+    /// * screen off or locked matches only the wildcard rows: idle, or the cold-charge scene when the battery is cold;
+    /// * `game_optimize` `None` means "follow performance mode" (HyperOS' default when nobody set it).
+    pub fn classify(
+        &self,
+        pkg: &str,
+        power_mode: PowerMode,
+        usb_online: bool,
+        screen_on: bool,
+        game_optimize: Option<bool>,
+        battery_temp_dc: Option<i32>,
+    ) -> SconfigId {
+        let perf = power_mode == PowerMode::HighPerformance;
+        let saver = matches!(power_mode, PowerMode::LowPower | PowerMode::SuperEndurance);
+        let optimize = game_optimize.unwrap_or(perf);
+        let idle = self.idle.pick(perf, saver, false);
+
+        if !screen_on {
+            if let Some((scene, below)) = self.cold_charge {
+                if usb_online && battery_temp_dc.is_some_and(|t| t < below) {
+                    return SconfigId(scene);
+                }
+            }
+            return SconfigId(idle);
+        }
+
+        // `ps` names a service process `pkg:service`; the scene tables key on the package.
+        let exact = pkg.split(':').next().unwrap_or(pkg);
+        let lower = exact.to_ascii_lowercase();
+        self.rules
+            .iter()
+            .find(|r| r.exact.contains(exact) || r.contains.iter().any(|k| lower.contains(k.as_str())))
+            .map_or(SconfigId(idle), |r| SconfigId(r.variant.pick(perf, saver, optimize)))
     }
 }
 
@@ -425,32 +502,135 @@ pub fn classify_scenario(
 mod tests {
     use super::*;
 
+    use PowerMode::*;
+
+    /// Screen on, no charger, game optimisation as `game_optimize`.
+    fn sc(pkg: &str, pm: PowerMode, game_optimize: Option<bool>) -> i32 {
+        SceneConfig::builtin().classify(pkg, pm, false, true, game_optimize, Some(300)).0
+    }
+
+    // Rows cite /odm/etc/setting.xml scenario ids; the final id goes through SwitchProcessor.mapToThermalId.
     #[test]
-    fn classifies_coloros_scenes_and_power_modes() {
-        assert_eq!(
-            classify_scenario("com.pubg.imobile", PowerMode::Balanced, false, true),
-            SconfigId::MGAME
-        );
-        assert_eq!(
-            classify_scenario("com.pubg.imobile", PowerMode::LowPower, false, true),
-            SconfigId::HP_MGAME
-        );
-        assert_eq!(
-            classify_scenario("com.oplus.camera", PowerMode::Balanced, false, true),
-            SconfigId::CAMERA
-        );
-        assert_eq!(
-            classify_scenario("org.telegram.messenger", PowerMode::HighPerformance, false, true),
-            SconfigId::PER_NORMAL
-        );
-        assert_eq!(
-            classify_scenario("org.telegram.messenger", PowerMode::LowPower, false, true),
-            SconfigId::HP_NORMAL
-        );
-        assert_eq!(
-            classify_scenario("", PowerMode::Balanced, true, false),
-            SconfigId::CHARGE
-        );
+    fn games_follow_game_optimize_like_switch_processor() {
+        // raw 18 (game) -> 19 unless optimise is on, then 18; raw 68 (per-game) -> 18 because 68 % 100 >= 50
+        assert_eq!(sc("com.pubg.imobile", Balanced, Some(false)), 19);
+        assert_eq!(sc("com.pubg.imobile", Balanced, Some(true)), 18);
+        assert_eq!(sc("com.pubg.imobile", Balanced, None), 19);
+        assert_eq!(sc("com.pubg.imobile", HighPerformance, None), 18);
+        // an explicit "off" beats performance mode (getConfigMode: mIsEnableOptimize wins)
+        assert_eq!(sc("com.pubg.imobile", HighPerformance, Some(false)), 19);
+        // yuanshen group {19,69}: 20 when optimising else 19; xingtie {25,75}: 25 else 19
+        assert_eq!(sc("com.miHoYo.GenshinImpact", Balanced, Some(false)), 19);
+        assert_eq!(sc("com.miHoYo.GenshinImpact", Balanced, Some(true)), 20);
+        assert_eq!(sc("com.HoYoverse.hkrpgoversea", Balanced, Some(false)), 19);
+        assert_eq!(sc("com.miHoYo.hkrpg", Balanced, Some(true)), 25);
+        assert_eq!(sc("com.pubg.imobile", LowPower, Some(true)), 501);
+    }
+
+    #[test]
+    fn game_lists_match_exact_packages_and_strip_process_suffix() {
+        // Game Turbo list entry that no substring rule knows
+        assert_eq!(sc("com.kiloo.subwaysurf", Balanced, Some(false)), 19);
+        assert_eq!(sc("com.pubg.imobile:service", Balanced, Some(false)), 19);
+        assert_eq!(sc("org.telegram.messenger", Balanced, Some(false)), 0);
+    }
+
+    #[test]
+    fn per_scenes_collapse_like_unperformance_group() {
+        // unperfromance {51 55 56 59 60 62 65 66 67 77} -> id - 50; 50, 57, 61 stay
+        assert_eq!(sc("com.antutu.ABenchMark", HighPerformance, None), 6);
+        assert_eq!(sc("com.oplus.camera", HighPerformance, None), 15);
+        assert_eq!(sc("com.baidu.BaiduMap", HighPerformance, None), 10);
+        assert_eq!(sc("com.google.android.dialer", HighPerformance, None), 5);
+        assert_eq!(sc("com.google.android.youtube", HighPerformance, None), 61);
+        assert_eq!(sc("com.taobao.taobao", HighPerformance, None), 57);
+        assert_eq!(sc("com.taobao.taobao", Balanced, None), 7);
+        assert_eq!(sc("org.telegram.messenger", HighPerformance, None), 50);
+        assert_eq!(sc("org.telegram.messenger", Balanced, None), 0);
+    }
+
+    #[test]
+    fn screen_off_only_matches_wildcard_rows_and_cold_charge() {
+        // setting.xml: every foreground row needs Screen=98, so a game with the screen off is `normal`
+        let cfg = SceneConfig::builtin();
+        let off = |pm, usb, temp| cfg.classify("com.pubg.imobile", pm, usb, false, Some(true), temp).0;
+        assert_eq!(off(Balanced, true, Some(300)), 0);
+        assert_eq!(off(HighPerformance, false, None), 50);
+        // row 27: Screen=99 and LowTempCharge=1 (battery below 15 degC while charging)
+        assert_eq!(off(Balanced, true, Some(120)), 27);
+        assert_eq!(off(Balanced, false, Some(120)), 0);
+    }
+
+    #[test]
+    fn battery_saver_is_a_port_extension() {
+        assert_eq!(sc("org.telegram.messenger", LowPower, None), 500);
+        assert_eq!(sc("com.oplus.camera", SuperEndurance, None), 15);
+    }
+
+    const MINI: &str = r#"{"version":1,"idle":{"sconfig":0,"performance":50},
+        "scenes":[{"sconfig":42,"performance":43,"packages":["com.Foo"],"keywords":["Bar"]}]}"#;
+
+    #[test]
+    fn builtin_json_is_valid() {
+        // would otherwise silently degrade to "no rules" at runtime
+        assert!(SceneConfig::parse(BUILTIN_SCENE_JSON).is_ok());
+    }
+
+    #[test]
+    fn custom_table_matches_packages_exactly_and_keywords_as_lowercase_substrings() {
+        let c = SceneConfig::parse(MINI).unwrap();
+        let sc = |pkg, pm| c.classify(pkg, pm, false, true, None, None).0;
+        assert_eq!(sc("com.Foo", Balanced), 42);
+        assert_eq!(sc("com.Foo:remote", HighPerformance), 43);
+        assert_eq!(sc("com.foo", Balanced), 0); // packages are case-sensitive
+        assert_eq!(sc("x.BAR.y", Balanced), 42); // keywords are lowercased on load
+        assert_eq!(sc("other", LowPower), 0); // no battery_saver variant: falls back to the base id
+    }
+
+    #[test]
+    fn malformed_tables_are_rejected() {
+        for bad in [
+            "",
+            "not json",
+            r#"{"version":2,"idle":{"sconfig":0},"scenes":[]}"#,
+            r#"{"version":1,"scenes":[]}"#,
+            r#"{"version":1,"idle":{"sconfig":0}}"#,
+            r#"{"version":1,"idle":{"sconfig":-1},"scenes":[]}"#,
+            r#"{"version":1,"idle":{"sconfig":0},"scenes":[{"sconfig":1}]}"#,
+            r#"{"version":1,"idle":{"sconfig":0},"scenes":[{"packages":["a"]}]}"#,
+            r#"{"version":1,"idle":{"sconfig":0},"scenes":[{"sconfig":1,"packages":"a"}]}"#,
+        ] {
+            assert!(SceneConfig::parse(bad).is_err(), "accepted: {bad}");
+        }
+    }
+
+    #[test]
+    fn reload_follows_the_file_and_keeps_the_last_good_table() {
+        let dir = std::env::temp_dir().join(format!("scene-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scene.json");
+        let _ = fs::remove_file(&path);
+        let mut m = ColorOsSceneManager::new();
+        m.scene_path = path.clone();
+        let sc = |m: &ColorOsSceneManager| m.scene.classify("com.Foo", Balanced, false, true, None, None).0;
+
+        m.reload_scene_config(); // missing file: built-in table
+        assert_eq!(sc(&m), 0);
+
+        fs::write(&path, MINI).unwrap();
+        m.reload_scene_config();
+        assert_eq!(sc(&m), 42);
+
+        // a broken edit (new mtime) is ignored, the previous table stays
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        fs::write(&path, "{ broken").unwrap();
+        m.reload_scene_config();
+        assert_eq!(sc(&m), 42);
+
+        fs::remove_file(&path).unwrap(); // deleted: back to the built-in table
+        m.reload_scene_config();
+        assert_eq!(sc(&m), 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
