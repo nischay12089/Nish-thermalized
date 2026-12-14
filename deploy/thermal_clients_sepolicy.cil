@@ -4,3 +4,20 @@
 (allow hal_camera mi_thermald (unix_stream_socket (connectto)))
 (allow vendor_qt_service mi_thermald (unix_stream_socket (connectto)))
 (allow vendor_hal_perf_default mi_thermald (unix_stream_socket (connectto)))
+
+; PifManager's Thermal tab (/system/priv-app, no root) drives the Xiaomi touch HAL like NotGameTurbo.
+; ColorOS runs priv-apps in a per-targetSdk domain (PifManager targets 36 -> priv_app_36, seen in avc logs);
+; priv_app_202404 covers the generic one.
+(allow priv_app_36 hal_touchfeature_xiaomi_service (service_manager (find)))
+(allow priv_app_36 hal_touchfeature_xiaomi_server (binder (call transfer)))
+(allow hal_touchfeature_xiaomi_server priv_app_36 (binder (call transfer)))
+(allow hal_touchfeature_xiaomi_server priv_app_36 (fd (use)))
+(allow priv_app_202404 hal_touchfeature_xiaomi_service (service_manager (find)))
+(allow priv_app_202404 hal_touchfeature_xiaomi_server (binder (call transfer)))
+(allow hal_touchfeature_xiaomi_server priv_app_202404 (binder (call transfer)))
+(allow hal_touchfeature_xiaomi_server priv_app_202404 (fd (use)))
+
+; The daemon reads PifManager's /data/user_de/0/com.android.pifmanager/files/scene.json. Stock policy
+; already lets mi_thermald (an mlstrustedsubject) search system_data_file (/data/user_de/0) and read
+; privapp_data_file, but not search /data/user_de itself.
+(allow mi_thermald system_userdir_file_202404 (dir (search)))

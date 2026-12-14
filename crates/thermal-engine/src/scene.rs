@@ -47,8 +47,12 @@ pub struct ColorOsSceneManager {
     external_override: Option<(SconfigId, String)>, // (override_id, foreground_pkg_at_override)
 
     scene: SceneConfig,
+    /// PifManager's Thermal tab table (its own data dir, rootless); beats `scene_path` while it exists.
+    app_scene_path: PathBuf,
     scene_path: PathBuf,
-    scene_mtime: Option<SystemTime>,
+    scene_stamp: Option<(PathBuf, SystemTime)>,
+    /// Logged once: the app's table exists but can't be read (usually a missing SELinux rule).
+    app_scene_warned: bool,
 }
 
 impl Default for ColorOsSceneManager {
@@ -75,30 +79,40 @@ impl ColorOsSceneManager {
             last_written_sconfig: None,
             external_override: None,
             scene: SceneConfig::builtin(),
+            app_scene_path: PathBuf::from(APP_SCENE_JSON_PATH),
             scene_path: PathBuf::from(SCENE_JSON_PATH),
-            scene_mtime: None,
+            scene_stamp: None,
+            app_scene_warned: false,
         }
     }
 
-    /// Re-reads `scene.json` when its mtime changes. A missing file means the built-in copy; an invalid
-    /// one is logged and the previous good table stays in force.
+    /// Re-reads `scene.json` when its path or mtime changes: the app's copy first, then the vendor one.
+    /// Neither present means the built-in copy; an invalid one is logged and the previous good table stays.
     fn reload_scene_config(&mut self) {
-        let mtime = fs::metadata(&self.scene_path).and_then(|m| m.modified()).ok();
-        if mtime == self.scene_mtime {
+        if let Err(e) = fs::metadata(&self.app_scene_path) {
+            if e.kind() != std::io::ErrorKind::NotFound && !self.app_scene_warned {
+                self.app_scene_warned = true;
+                tlog_warn!("can't read {}: {e}; using the vendor table", self.app_scene_path.display());
+            }
+        }
+        let stamp = [&self.app_scene_path, &self.scene_path].into_iter().find_map(|p| {
+            fs::metadata(p).and_then(|m| m.modified()).ok().map(|t| (p.clone(), t))
+        });
+        if stamp == self.scene_stamp {
             return;
         }
-        self.scene_mtime = mtime;
-        if mtime.is_none() {
-            tlog_info!("{} gone, using the built-in scene table", self.scene_path.display());
+        self.scene_stamp = stamp.clone();
+        let Some((path, _)) = stamp else {
+            tlog_info!("no scene.json, using the built-in scene table");
             self.scene = SceneConfig::builtin();
             return;
-        }
-        match SceneConfig::load(&self.scene_path) {
+        };
+        match SceneConfig::load(&path) {
             Ok(cfg) => {
-                tlog_info!("loaded {}", self.scene_path.display());
+                tlog_info!("loaded {}", path.display());
                 self.scene = cfg;
             }
-            Err(e) => tlog_warn!("ignoring {}: {e}", self.scene_path.display()),
+            Err(e) => tlog_warn!("ignoring {}: {e}", path.display()),
         }
     }
 
@@ -126,7 +140,8 @@ impl ColorOsSceneManager {
                 .unwrap_or(0);
 
         self.reload_scene_config();
-        let new_pm = self.detect_coloros_power_mode();
+        let detected_pm = self.detect_coloros_power_mode();
+        let new_pm = self.scene.power_mode.unwrap_or(detected_pm);
         let fg_pkg = detect_foreground_package();
 
         // Clear external sconfig override if the user switched foreground apps
@@ -154,14 +169,15 @@ impl ColorOsSceneManager {
         let desired_sc = if let Some((ovr, _)) = self.external_override {
             ovr
         } else {
-            self.scene.classify(
+            let auto = self.scene.classify(
                 &self.foreground_pkg,
                 new_pm,
                 self.usb_online,
                 self.screen_on,
                 game_optimize_setting(),
                 read_int_file(Path::new("/sys/class/power_supply/battery/temp")),
-            )
+            );
+            pick_forced(self.scene.force, auto, self.usb_online, self.screen_on)
         };
 
         if force_initial || desired_sc != self.active_sconfig || new_pm != self.power_mode {
@@ -333,6 +349,9 @@ fn is_app_package(pkg: &str) -> bool {
 }
 
 const SCENE_JSON_PATH: &str = "/vendor/etc/scene.json";
+/// Written by PifManager's Thermal tab (device-protected storage). mi_thermald may read `privapp_data_file`
+/// and is an mlstrustedsubject, so no extra policy is needed for this path.
+const APP_SCENE_JSON_PATH: &str = "/data/user_de/0/com.android.pifmanager/files/scene.json";
 const SCENE_JSON_MAX_BYTES: usize = 1 << 20;
 const BUILTIN_SCENE_JSON: &str = include_str!("../../../deploy/scene.json");
 
@@ -347,6 +366,17 @@ fn game_optimize_setting() -> Option<bool> {
         Some("0" | "off" | "false") => Some(false),
         Some("auto") => None,
         _ => DEFAULT_GAME_OPTIMIZE,
+    }
+}
+
+/// Applies the app's fixed profile (`"force_sconfig"`: No limits = 6, Gaming = 18, ...) on top of
+/// `auto`, the scene the per-app table picked (already screen-off / cold-charge aware).
+/// Forced whenever the screen is on (charging included: nolimits keeps its own SIC charge rule);
+/// screen off returns to `auto`, i.e. idle or the cold-charge scene.
+fn pick_forced(force: Option<i32>, auto: SconfigId, _usb_online: bool, screen_on: bool) -> SconfigId {
+    match force {
+        Some(id) if screen_on => SconfigId(id),
+        _ => auto,
     }
 }
 
@@ -394,6 +424,10 @@ struct Rule {
 
 /// The foreground-package classifier loaded from `scene.json` (schema in README.md).
 pub struct SceneConfig {
+    /// `"power_mode"`: the app's Balanced / Performance / Battery profile, replacing ColorOS detection.
+    pub power_mode: Option<PowerMode>,
+    /// `"force_sconfig"`: the app's fixed profile (No limits, Gaming, any id), see `pick_forced`.
+    pub force: Option<i32>,
     idle: Variant,
     cold_charge: Option<(i32, i32)>, // (scene, battery temp below this, tenths of degC)
     rules: Vec<Rule>,
@@ -423,6 +457,22 @@ impl SceneConfig {
                 o.get("below_dc").and_then(Value::as_i64).ok_or("cold_charge: missing 'below_dc'")? as i32,
             )),
         };
+        let power_mode = match root.get("power_mode") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(match v.as_str() {
+                Some("balanced") => PowerMode::Balanced,
+                Some("performance") => PowerMode::HighPerformance,
+                Some("battery") => PowerMode::LowPower,
+                _ => return Err("'power_mode' must be balanced, performance or battery".into()),
+            }),
+        };
+        let force = match root.get("force_sconfig") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_i64() {
+                Some(n @ 0..=9999) => Some(n as i32),
+                _ => return Err("'force_sconfig' must be an integer 0..9999".into()),
+            },
+        };
         let mut rules = Vec::new();
         for (i, r) in root.get("scenes").and_then(Value::as_array).ok_or("missing 'scenes'")?.iter().enumerate() {
             let name = r.get("name").and_then(Value::as_str).unwrap_or("?");
@@ -439,7 +489,7 @@ impl SceneConfig {
             }
             rules.push(Rule { variant, exact, contains });
         }
-        Ok(Self { idle, cold_charge, rules })
+        Ok(Self { power_mode, force, idle, cold_charge, rules })
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -453,6 +503,8 @@ impl SceneConfig {
         Self::parse(BUILTIN_SCENE_JSON).unwrap_or_else(|e| {
             tlog_err!("built-in scene.json is invalid ({e}); no app rules");
             Self {
+                power_mode: None,
+                force: None,
                 idle: Variant { scene: 0, performance: Some(50), optimize: None, battery_saver: Some(500) },
                 cold_charge: None,
                 rules: Vec::new(),
@@ -588,6 +640,26 @@ mod tests {
     }
 
     #[test]
+    fn forced_profile_applies_only_with_screen_on() {
+        let auto = SconfigId(19);
+        assert_eq!(pick_forced(Some(6), auto, false, true), SconfigId(6));
+        assert_eq!(pick_forced(Some(6), auto, true, true), SconfigId(6)); // charging still forced
+        assert_eq!(pick_forced(Some(6), SconfigId(27), true, false), SconfigId(27)); // screen off: cold charge kept
+        assert_eq!(pick_forced(None, auto, false, true), auto);
+    }
+
+    #[test]
+    fn profile_fields_parse() {
+        let with = |extra: &str| SceneConfig::parse(&MINI.replacen('{', &format!("{{{extra},"), 1));
+        let c = with(r#""power_mode":"battery","force_sconfig":6"#).unwrap();
+        assert_eq!((c.power_mode, c.force), (Some(LowPower), Some(6)));
+        let c = SceneConfig::parse(MINI).unwrap();
+        assert_eq!((c.power_mode, c.force), (None, None));
+        assert!(with(r#""power_mode":"turbo""#).is_err());
+        assert!(with(r#""force_sconfig":-1"#).is_err());
+    }
+
+    #[test]
     fn malformed_tables_are_rejected() {
         for bad in [
             "",
@@ -611,6 +683,7 @@ mod tests {
         let path = dir.join("scene.json");
         let _ = fs::remove_file(&path);
         let mut m = ColorOsSceneManager::new();
+        m.app_scene_path = dir.join("app-scene.json");
         m.scene_path = path.clone();
         let sc = |m: &ColorOsSceneManager| m.scene.classify("com.Foo", Balanced, false, true, None, None).0;
 
@@ -618,6 +691,14 @@ mod tests {
         assert_eq!(sc(&m), 0);
 
         fs::write(&path, MINI).unwrap();
+        m.reload_scene_config();
+        assert_eq!(sc(&m), 42);
+
+        // the app's table wins while it exists, the vendor one comes back when it is removed
+        fs::write(&m.app_scene_path, MINI.replace("42", "77")).unwrap();
+        m.reload_scene_config();
+        assert_eq!(sc(&m), 77);
+        fs::remove_file(&m.app_scene_path).unwrap();
         m.reload_scene_config();
         assert_eq!(sc(&m), 42);
 
