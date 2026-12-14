@@ -61,7 +61,13 @@ impl EngineCore {
     pub fn initialize() -> Self {
         let repo = ConfigRepository::load_from_device();
         let sensors = SensorManager::discover();
+        let mut sensors = sensors;
         let mut devices = DeviceManager::discover(&repo.cooling_specs, &sensors);
+        let mut virtual_sensors = Vec::new();
+        match repo.load_global_profile() {
+            Some(g) => Self::register_sensors(&mut sensors, &mut devices, &mut virtual_sensors, &g),
+            None => tlog_info!("no global-mode profile: virtual sensors unavailable"),
+        }
         // Clear throttling left behind by a previous daemon before taking over.
         devices.restore_all_defaults();
 
@@ -78,7 +84,7 @@ impl EngineCore {
             monitors: Vec::new(),
             ss_rules: Vec::new(),
             sic_rules: Vec::new(),
-            virtual_sensors: Vec::new(),
+            virtual_sensors,
             boost: BoostController::default(),
             start_instant: Instant::now(),
             next_virtual_refresh_ms: 0,
@@ -103,11 +109,7 @@ impl EngineCore {
             tlog_info!("sconfig {} ({}): no usable profile, keeping the current one", sc.0, sc.label());
             return;
         };
-        self.sensors.configure_profile_sensors(&prof.simulated_sensors, &prof.virtual_sensors);
-        self.virtual_sensors = prof.virtual_sensors.iter().map(|v| v.name.clone()).collect();
-        for v in &self.virtual_sensors {
-            self.devices.ensure_polling_device(v);
-        }
+        Self::register_sensors(&mut self.sensors, &mut self.devices, &mut self.virtual_sensors, &prof);
         self.devices.clear_all_votes();
 
         let ThermalProfile { source_name, monitor_rules, ss_rules, sic_rules, .. } = prof;
@@ -141,6 +143,22 @@ impl EngineCore {
         self.active_profile_name = source_name;
         self.next_virtual_refresh_ms = now_ms;
         self.evaluate_due(now_ms, true);
+    }
+
+    /// Registers a profile's simulated/virtual sensors (and each virtual sensor's polling device).
+    fn register_sensors(
+        sensors: &mut SensorManager,
+        devices: &mut DeviceManager,
+        names: &mut Vec<String>,
+        prof: &ThermalProfile,
+    ) {
+        sensors.configure_profile_sensors(&prof.simulated_sensors, &prof.virtual_sensors);
+        for v in &prof.virtual_sensors {
+            devices.ensure_polling_device(&v.name);
+            if !names.contains(&v.name) {
+                names.push(v.name.clone());
+            }
+        }
     }
 
     pub fn handle_boost_event(&mut self) {

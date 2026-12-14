@@ -38,6 +38,8 @@ fn run_self_test() -> i32 {
             cd.cooling_type, cd.name, cd.value
         );
     }
+    // A one-shot diagnostic must not leave its throttling behind.
+    core.devices.restore_all_defaults();
     0
 }
 

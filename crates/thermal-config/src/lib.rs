@@ -65,6 +65,17 @@ impl ConfigRepository {
         (rules > 0).then_some(p)
     }
 
+    /// Profile of the `thermal-global-mode` scenario. mi_thermald loads it at startup: the sensors
+    /// it defines (`VIRTUAL-SENSOR0`, `BAT_SOC`, ...) stay registered across every `sconfig` switch,
+    /// because the per-scenario files carry rules only.
+    pub fn load_global_profile(&self) -> Option<ThermalProfile> {
+        let mode = fs::read_to_string(GLOBAL_MODE_FILE)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(0);
+        self.sconfig_map.get(&mode).and_then(|n| self.load_file(n, mode))
+    }
+
     /// `thermal_switch_config`: mapped file -> `thermal-global-mode` file -> `thermal-backup.conf`.
     /// `None` means keep the currently active profile.
     pub fn load_profile_for_sconfig(&self, sconfig: i32) -> Option<ThermalProfile> {
