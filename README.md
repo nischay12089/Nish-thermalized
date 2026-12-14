@@ -35,70 +35,137 @@ and sensor mapping is read at start-up from the device's own `thermal-*.conf` fi
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the crate layout, data flow and the mapping to mi_thermald's sources.
 
-## Thermal profiles (sconfig)
+## Sensor detection
+
+Every threshold below is compared against a temperature the daemon builds from the kernel's thermal zones.
+
+**Skin temperature (`VIRTUAL-SENSOR0`).** The profiles' own sensor definition is a weighted sum of seven zones, read by
+zone type name from `/sys/class/thermal`:
+
+| zone | weight | note |
+|---|---:|---|
+| `quiet_therm` | +0.715 | largest weight |
+| `pa_therm0` | +0.424 | |
+| `battery` | +0.242 | |
+| `wifi_therm` | +0.222 | |
+| `pa_therm1` | -0.165 | negative: a hotter reading lowers the result |
+| `charger_therm` | -0.228 | negative |
+| `cpu_therm` | -0.268 | negative |
+
+`skin = sum(weight x temp) / 1000 + 1.034 degC + board_sensor_temp_comp`, where the compensation is the config's constant plus
+the offset ColorOS writes to `thermal_message/board_sensor_temp_comp`. The weights add up to 0.942, not 1, which the
+constant compensates. The sensor is refreshed every 1000 ms by default; `[MONITOR-SENSOR0]` votes shorter or longer
+periods per tier. The last three samples are kept because the charge PID needs them.
+
+Invalid readings are handled like mi_thermald: a zone at or below -200 degC (a disconnected RF thermistor reports
+-273 degC) is dropped, and a reading of -40, 0 or 125 degC is read a second time before it is used.
+
+**Other sensors the rules use.**
+
+* `BAT_SOC`: `/sys/class/power_supply/battery/capacity`, polled every 10 s (50 % if unreadable). The battery-current-limit
+  rules cap CPU clusters or hotplug cores when charge is very low.
+* `TEMP_AWARE`: `/sys/class/power_debug/temp_aware`, polled every 10 s; drives the temperature-aware limit rules.
+* `flash_therm`: a plain zone, read directly. In the normal profile it votes `temp_state` at 60 degC and 65 degC.
+* Not temperatures but inputs to the engine: `thermal_message/usb_online` (selects the charge profile),
+  `screen_state`, `charger_temp` (0-8 level that raises or lowers the charge-current headroom) and `cpu_nolimit_temp`
+  (below it `ss` does not cap).
+
+Rules per sensor across all 46 shipped profiles:
+
+| sensor | rules using it |
+|---|---|
+| `VIRTUAL-SENSOR0` | 435 monitor, 20 sic, 225 ss |
+| `flash_therm` | 45 monitor |
+| `BAT_SOC` | 44 monitor |
+| `TEMP_AWARE` | 3 monitor |
+
+## Thermal profiles (sconfig) and CPU thresholds
 
 `sconfig` is the scenario id the engine writes to `/sys/class/thermal/thermal_message/sconfig`. It is resolved through
 the region map (`thermal-map-india.conf` on the tested device) to one profile file. The table lists every id whose
 profile ships on the device; the other ids in the map name regional, unfold or demo files that are not installed and
-fall back to the global-mode profile.
+fall back to the global-mode profile. Which scenario is picked comes from `scene.rs`: a benchmark app selects
+`nolimits`, Genshin selects `yuanshen`, other games `mgame`/`tgame`, camera, video, navigation and calls their own
+profile, the charger with the screen off selects `charge`, and everything else is `normal`; the ColorOS power mode
+swaps in the `per-` (high performance) or `hp-` (low power) variants.
 
-How to read it: *CPU0 first cap* is the skin temperature where `cpu0` first drops below its default and the
-frequency it drops to; *CPU7 floor* is the lowest frequency `ss` will force on the prime core; *battery max level*
-is the highest `battery` charge-throttle level the `monitor` rule can vote; *charge current* is the `sic` limit from
-the coolest to the hottest tier. All temperatures are the weighted virtual skin sensor (`VIRTUAL-SENSOR0`).
+**How the CPU rule works.** The four clusters (`cpu0` efficiency, `cpu2` and `cpu5` performance, `cpu7` prime) each have an
+`ss` rule with a ladder of trigger temperatures, each paired with a lower release (`clr`) and a frequency cap. When the
+skin temperature crosses a rung the cap steps down one frequency level per 2 s tick, never jumping straight to the
+target; when it falls below the release temperature the cap steps back up, and below the first rung the cluster returns to
+its default maximum (`cpu0` 2016, `cpu2` 3014, `cpu5` 2803, `cpu7` 3206 MHz on the tested device). When a scenario
+switches, the cap fast-forwards to the new profile's value at once.
 
-| sconfig | scenario | CPU0 first cap | CPU7 floor | battery max level | charge current |
+Each cell reads `first rung -> last rung: first cap -> last cap in MHz (number of rungs)`:
+
+| sconfig | scenario | cpu0 | cpu2 | cpu5 | cpu7 |
 |---:|---|---|---|---|---|
-| 0 | normal | 30 °C → 1785 MHz | 787 MHz | 1514 | 15600→600 mA |
-| 1 | huanji | 25 °C → 1190 MHz | 787 MHz | 1515 | - |
-| 5 | phone | 45 °C → 1516 MHz | 633 MHz | 1515 | 10000→500 mA |
-| 6 | nolimits | - | 480 MHz | - | 15600→600 mA |
-| 7 | class0 | 40 °C → 1785 MHz | 787 MHz | 1414 | 15600→600 mA |
-| 9 | arvr | 45 °C → 1516 MHz | 633 MHz | 1414 | 15600→600 mA |
-| 10 | navigation | 39 °C → 1516 MHz | 633 MHz | 1515 | - |
-| 11 | video | 30 °C → 1785 MHz | 633 MHz | 1414 | 15600→600 mA |
-| 14 | videochat | 30 °C → 1785 MHz | 633 MHz | 1414 | 10000→500 mA |
-| 15 | camera | 40 °C → 1401 MHz | 787 MHz | 1515 | - |
-| 16 | 4k | 40 °C → 1286 MHz | 787 MHz | 1515 | - |
-| 17 | 4k | 40 °C → 1286 MHz | 787 MHz | 1515 | - |
-| 18 | tgame | 45 °C → 1516 MHz | 633 MHz | 1515 | 15600→600 mA |
-| 19 | mgame | 43 °C → 1516 MHz | 787 MHz | 1515 | 15600→500 mA |
-| 20 | yuanshen | 45 °C → 1516 MHz | 633 MHz | 1514 | 15600→600 mA |
-| 25 | xingtie | 45 °C → 1516 MHz | 633 MHz | 1514 | 15600→600 mA |
-| 26 | highfps | 40 °C → 1516 MHz | 480 MHz | 1515 | - |
-| 27 | charge | 40 °C → 1785 MHz | 787 MHz | 1514 | 15600→600 mA |
-| 50 | per-normal | 30 °C → 1785 MHz | 633 MHz | 1514 | 15600→600 mA |
-| 57 | per-class0 | 45 °C → 1516 MHz | 633 MHz | 1414 | 15600→600 mA |
-| 61 | per-video | 30 °C → 1785 MHz | 633 MHz | 1414 | 15600→600 mA |
-| 76 | highfps | 40 °C → 1516 MHz | 480 MHz | 1515 | - |
-| 500 | hp-normal | 30 °C → 1785 MHz | 480 MHz | 1500 | 15600→600 mA |
-| 501 | hp-mgame | 43 °C → 1401 MHz | 480 MHz | 1514 | 15600→600 mA |
-| 700 | cgame | 15 °C → 1401 MHz | 787 MHz | 1514 | 15600→600 mA |
-| 701 | cclassvideo | 45 °C → 1516 MHz | 633 MHz | 1414 | 15600→600 mA |
-| 703 | recharge | 15 °C → 1401 MHz | 787 MHz | 1514 | 15600→600 mA |
-| 900 | demo-normal | 40 °C → 1785 MHz | 787 MHz | 1515 | - |
-| 901 | demo-huanji | 25 °C → 1190 MHz | 787 MHz | 1515 | - |
-| 905 | demo-phone | 45 °C → 1516 MHz | 633 MHz | 1515 | - |
-| 906 | demo-nolimits | - | 480 MHz | 1515 | - |
-| 907 | demo-class0 | 40 °C → 1785 MHz | 787 MHz | 1515 | - |
-| 909 | demo-arvr | 45 °C → 1516 MHz | 633 MHz | 1515 | - |
-| 910 | demo-navigation | 39 °C → 1516 MHz | 633 MHz | 1515 | - |
-| 911 | demo-video | 40 °C → 1785 MHz | 633 MHz | 1515 | - |
-| 914 | demo-videochat | 40 °C → 1785 MHz | 633 MHz | 1515 | - |
-| 915 | demo-camera | 40 °C → 1401 MHz | 787 MHz | 1515 | - |
-| 916 | demo-4k | 40 °C → 1286 MHz | 787 MHz | 1515 | - |
-| 918 | demo-tgame | 45 °C → 1516 MHz | 633 MHz | 1515 | - |
-| 919 | demo-mgame | 43 °C → 1516 MHz | 787 MHz | 1515 | - |
-| 926 | demo-highfps | 40 °C → 1516 MHz | 480 MHz | 1515 | - |
-| 950 | demo-per-normal | 45 °C → 1516 MHz | 633 MHz | 1515 | - |
-| 957 | demo-per-class0 | 45 °C → 1516 MHz | 633 MHz | 1515 | - |
-| 961 | demo-per-video | 45 °C → 1516 MHz | 633 MHz | 1515 | - |
-| 1400 | demo-hp-normal | 40 °C → 1632 MHz | 480 MHz | 1515 | - |
-| 1401 | demo-hp-mgame | 43 °C → 1401 MHz | 480 MHz | 1515 | - |
+| 0 | normal | 30→48 °C: 1786→1075 (7) | 25→50 °C: 2707→787 (17) | 25→50 °C: 2707→480 (17) | 25→48 °C: 2746→787 (15) |
+| 1 | huanji | 25→42.5 °C: 1190→614 (2) | 15→42.5 °C: 2074→787 (9) | 15→42.5 °C: 2208→634 (9) | 15→42.5 °C: 2400→787 (9) |
+| 5 | phone | 45→48 °C: 1517→1190 (2) | 15→41 °C: 1517→634 (3) | 15→41 °C: 1517→634 (3) | 15→41 °C: 1478→634 (3) |
+| 6 | nolimits | no cap | 51→51 °C: 480→480 (1) | 51→51 °C: 480→480 (1) | 51→51 °C: 480→480 (1) |
+| 7 | class0 | 40→48 °C: 1786→1190 (3) | 25→48 °C: 2707→787 (11) | 25→48 °C: 2707→787 (11) | 25→50 °C: 2746→787 (11) |
+| 9 | arvr | 45→45 °C: 1517→1517 (1) | 37→52 °C: 1517→634 (2) | 37→52 °C: 1517→634 (2) | 37→52 °C: 1786→634 (2) |
+| 10 | navigation | 39→45 °C: 1517→1190 (4) | 25→45 °C: 2074→634 (7) | 25→45 °C: 2074→634 (7) | 25→45 °C: 2054→634 (7) |
+| 11 | video | 30→48 °C: 1786→1190 (7) | 25→48 °C: 2707→787 (16) | 25→48 °C: 2707→787 (16) | 15→48 °C: 2746→634 (16) |
+| 14 | videochat | 30→48 °C: 1786→1190 (7) | 25→45 °C: 2074→634 (12) | 25→45 °C: 2074→634 (12) | 25→48 °C: 2054→634 (13) |
+| 15 | camera | 40→48 °C: 1402→1190 (2) | 15→48 °C: 2707→634 (6) | 15→48 °C: 2707→634 (6) | 15→48 °C: 2957→787 (6) |
+| 16 | 4k | 40→48 °C: 1286→1190 (2) | 15→48 °C: 2707→634 (6) | 15→48 °C: 2707→634 (6) | 15→48 °C: 3053→787 (6) |
+| 17 | 4k | 40→48 °C: 1286→1190 (2) | 15→48 °C: 2707→634 (6) | 15→48 °C: 2707→634 (6) | 15→48 °C: 3053→787 (6) |
+| 18 | tgame | 45→48 °C: 1517→1075 (2) | 43.5→48 °C: 2208→634 (7) | 43.5→48 °C: 2208→634 (7) | 43.5→48 °C: 2400→634 (7) |
+| 19 | mgame | 43→46 °C: 1517→1075 (2) | 36→46 °C: 2208→634 (7) | 36→46 °C: 2323→634 (7) | 36→46 °C: 2400→787 (7) |
+| 20 | yuanshen | 45→48 °C: 1517→1075 (2) | 48→48 °C: 634→634 (1) | 48→48 °C: 634→634 (1) | 48→48 °C: 634→634 (1) |
+| 25 | xingtie | 45→48 °C: 1517→1075 (2) | 50→50 °C: 634→634 (1) | 50→50 °C: 634→634 (1) | 50→50 °C: 634→634 (1) |
+| 26 | highfps | 40→48 °C: 1517→1190 (2) | 25→46 °C: 2323→941 (8) | 25→46 °C: 2323→941 (8) | 15→48 °C: 2054→480 (11) |
+| 27 | charge | 40→48 °C: 1786→1075 (3) | 25→50 °C: 2707→787 (13) | 25→50 °C: 2707→480 (13) | 25→48 °C: 2746→787 (11) |
+| 50 | per-normal | 30→48 °C: 1786→1190 (6) | 30→50 °C: 2438→634 (15) | 30→50 °C: 2323→634 (15) | 30→50 °C: 2515→634 (15) |
+| 57 | per-class0 | 45→48 °C: 1517→1190 (2) | 37→50 °C: 1632→634 (10) | 37→50 °C: 1632→634 (10) | 37→50 °C: 1786→634 (10) |
+| 61 | per-video | 30→48 °C: 1786→1190 (6) | 30→50 °C: 2438→634 (16) | 30→50 °C: 2323→634 (16) | 30→50 °C: 2515→634 (16) |
+| 76 | highfps | 40→48 °C: 1517→1190 (2) | 25→46 °C: 2323→941 (8) | 25→46 °C: 2323→941 (8) | 15→48 °C: 2054→480 (11) |
+| 500 | hp-normal | 30→46 °C: 1786→365 (7) | 25→46 °C: 2323→480 (13) | 25→46 °C: 2323→480 (13) | 25→46 °C: 2170→480 (13) |
+| 501 | hp-mgame | 43→46 °C: 1402→365 (2) | 36→46 °C: 2074→480 (7) | 36→46 °C: 2208→480 (7) | 36→46 °C: 2112→480 (7) |
+| 700 | cgame | 15→46 °C: 1402→1075 (3) | 15→46 °C: 1920→787 (3) | 15→46 °C: 1824→787 (3) | 15→46 °C: 1786→787 (3) |
+| 701 | cclassvideo | 45→48 °C: 1517→1190 (2) | 25→50 °C: 2323→634 (10) | 25→50 °C: 2323→634 (10) | 25→50 °C: 2112→634 (10) |
+| 703 | recharge | 15→48 °C: 1402→1075 (6) | 15→50 °C: 1402→787 (7) | 15→50 °C: 1402→480 (7) | 15→48 °C: 1363→787 (7) |
+| 900 | demo-normal | 40→48 °C: 1786→1075 (3) | 25→50 °C: 2707→787 (13) | 25→50 °C: 2707→480 (13) | 25→48 °C: 2746→787 (11) |
+| 901 | demo-huanji | 25→42.5 °C: 1190→614 (2) | 15→42.5 °C: 2074→787 (9) | 15→42.5 °C: 2208→634 (9) | 15→42.5 °C: 2400→787 (9) |
+| 905 | demo-phone | 45→48 °C: 1517→1190 (2) | 15→41 °C: 1517→634 (3) | 15→41 °C: 1517→634 (3) | 15→41 °C: 1478→634 (3) |
+| 906 | demo-nolimits | no cap | 51→51 °C: 480→480 (1) | 51→51 °C: 480→480 (1) | 51→51 °C: 480→480 (1) |
+| 907 | demo-class0 | 40→48 °C: 1786→1190 (3) | 25→48 °C: 2707→787 (11) | 25→48 °C: 2707→787 (11) | 25→50 °C: 2746→787 (11) |
+| 909 | demo-arvr | 45→45 °C: 1517→1517 (1) | 37→52 °C: 1517→634 (2) | 37→52 °C: 1517→634 (2) | 37→52 °C: 1786→634 (2) |
+| 910 | demo-navigation | 39→45 °C: 1517→1190 (4) | 25→45 °C: 2074→634 (7) | 25→45 °C: 2074→634 (7) | 25→45 °C: 2054→634 (7) |
+| 911 | demo-video | 40→48 °C: 1786→1190 (3) | 25→48 °C: 2707→787 (12) | 25→48 °C: 2707→787 (12) | 15→48 °C: 2746→634 (12) |
+| 914 | demo-videochat | 40→48 °C: 1786→1190 (3) | 25→45 °C: 2074→634 (7) | 25→45 °C: 2074→634 (7) | 25→48 °C: 2112→634 (8) |
+| 915 | demo-camera | 40→48 °C: 1402→1190 (2) | 15→48 °C: 2707→634 (6) | 15→48 °C: 2707→634 (6) | 15→48 °C: 2957→787 (6) |
+| 916 | demo-4k | 40→48 °C: 1286→1190 (2) | 15→48 °C: 2707→634 (6) | 15→48 °C: 2707→634 (6) | 15→48 °C: 3053→787 (6) |
+| 918 | demo-tgame | 45→48 °C: 1517→1075 (2) | 43.5→48 °C: 2208→634 (7) | 43.5→48 °C: 2208→634 (7) | 43.5→48 °C: 2400→634 (7) |
+| 919 | demo-mgame | 43→46 °C: 1517→1075 (2) | 36→46 °C: 2208→634 (7) | 36→46 °C: 2323→634 (7) | 36→46 °C: 2400→787 (7) |
+| 926 | demo-highfps | 40→48 °C: 1517→1190 (2) | 25→46 °C: 2323→941 (8) | 25→46 °C: 2323→941 (8) | 15→48 °C: 2054→480 (11) |
+| 950 | demo-per-normal | 45→48 °C: 1517→1190 (2) | 37→50 °C: 2074→634 (10) | 37→50 °C: 2074→634 (10) | 37→50 °C: 2054→634 (10) |
+| 957 | demo-per-class0 | 45→48 °C: 1517→1190 (2) | 37→50 °C: 1632→634 (10) | 37→50 °C: 1632→634 (10) | 37→50 °C: 1786→634 (10) |
+| 961 | demo-per-video | 45→48 °C: 1517→1190 (2) | 35→50 °C: 1728→634 (11) | 35→50 °C: 1728→634 (11) | 35→50 °C: 1786→634 (11) |
+| 1400 | demo-hp-normal | 40→46 °C: 1632→365 (3) | 25→46 °C: 2323→480 (8) | 25→46 °C: 2323→480 (8) | 25→46 °C: 2170→480 (8) |
+| 1401 | demo-hp-mgame | 43→46 °C: 1402→365 (2) | 36→46 °C: 2074→480 (7) | 36→46 °C: 2208→480 (7) | 36→46 °C: 2112→480 (7) |
+
+**What the scenarios do differently**
+
+* `normal` and `charge`: the baseline. The clusters start capping at 25 degC skin and take up to 17 small steps down to
+  787 MHz (480 MHz for `cpu5`) by 50 degC; `cpu0` only starts at 30 degC (40 degC while charging).
+* `class0`: same ladder as `normal`, `cpu0` starts later (40 degC).
+* `video`: the `normal` ladder, except the prime core starts at 15 degC and ends at 634 MHz.
+* `camera`: capping starts at 15 degC on the three big clusters but has only 6 rungs, floors 634-787 MHz; `cpu0` caps at
+  1402 MHz from 40 degC.
+* `mgame`/`tgame`: sustained gaming is allowed to run hot. Capping starts at 36 degC (`mgame`) or 43.5 degC (`tgame`) and
+  ends at 46-48 degC with only 7 rungs, floors 634-787 MHz.
+* `yuanshen`: a cliff instead of a ladder. The big clusters stay uncapped until 48 degC, then drop to 634 MHz in one step;
+  `cpu0` caps at 45 degC.
+* `nolimits` (benchmarks): no `cpu0` cap, and the other clusters drop to 480 MHz only at 51 degC.
+* `huanji`: the strictest ladder. Capping starts at 15 degC (25 degC for `cpu0`) and ends at 42.5 degC.
+* `phone`/`arvr`: few rungs with large steps, 1517 MHz first cap and 634 MHz at the end.
 
 Every rule of every profile (sensor, device, trigger range, targets, polling) is in
-[docs/SCONFIGS.md](docs/SCONFIGS.md), generated from the decrypted configs. Hysteresis (`clr`) and the
-intermediate tiers stay in the config files.
+[docs/SCONFIGS.md](docs/SCONFIGS.md), generated from the decrypted configs. Hysteresis (`clr`) and the intermediate
+tiers stay in the config files.
 
 ## Layout
 
