@@ -263,6 +263,11 @@ mod android_impl {
         idx: usize,
     ) -> binder_status_t {
         let slice = &*(arr as *const Vec<Temperature>);
+        // Java `createTypedArray` reads a non-null flag before each element (NDK `AParcel_writeParcelable`).
+        let rc = AParcel_writeInt32(parcel, 1);
+        if rc != STATUS_OK {
+            return rc;
+        }
         write_temperature_parcelable(parcel, &slice[idx])
     }
 
@@ -272,6 +277,11 @@ mod android_impl {
         idx: usize,
     ) -> binder_status_t {
         let slice = &*(arr as *const Vec<TemperatureThreshold>);
+        // Java `createTypedArray` reads a non-null flag before each element (NDK `AParcel_writeParcelable`).
+        let rc = AParcel_writeInt32(parcel, 1);
+        if rc != STATUS_OK {
+            return rc;
+        }
         write_threshold_parcelable(parcel, &slice[idx])
     }
 
@@ -281,6 +291,11 @@ mod android_impl {
         idx: usize,
     ) -> binder_status_t {
         let slice = &*(arr as *const Vec<CoolingDevice>);
+        // Java `createTypedArray` reads a non-null flag before each element (NDK `AParcel_writeParcelable`).
+        let rc = AParcel_writeInt32(parcel, 1);
+        if rc != STATUS_OK {
+            return rc;
+        }
         write_cooling_parcelable(parcel, &slice[idx])
     }
 
