@@ -1,6 +1,6 @@
+# The NDK linker is machine specific: set CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER
+# (and ANDROID_NDK_CLANG for the build script) or put them in a parent .cargo/config.toml.
 [target.aarch64-linux-android]
-linker = "C:/Users/Nischay_12089/AppData/Local/Android/Sdk/ndk/29.0.14206865/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android35-clang.cmd"
-ar = "C:/Users/Nischay_12089/AppData/Local/Android/Sdk/ndk/29.0.14206865/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ar.exe"
 rustflags = [
     "-C", "link-arg=-Wl,-z,max-page-size=16384",
     "-C", "link-arg=-Wl,--build-id=sha1",

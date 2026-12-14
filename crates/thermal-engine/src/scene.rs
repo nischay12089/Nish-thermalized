@@ -1,6 +1,6 @@
 //! ColorOS 17 Scenario & Power-Mode -> Xiaomi `sconfig` Controller.
 //!
-//! Bridges the core gap between ColorOS 17 and Xiaomi POCO F7 (`onyx`) thermal configs:
+//! Bridges the gap between ColorOS 17 and the mi_thermald `sconfig` profiles:
 //! - Detects ColorOS `High Performance Mode` (`high_performance_mode_on`),
 //!   `Battery Saver / Low Power` (`low_power`), and `Super Power Save / Endurance`
 //!   (`super_powersave_mode_state`, `super_endurance_mode_state`) with zero JVM

@@ -86,9 +86,7 @@ fn main() {
     }
     fs::write(&stub_c, c_src).expect("write binder_ndk_stub.c");
 
-    let clang = env::var("ANDROID_NDK_CLANG").unwrap_or_else(|_| {
-        "C:/Users/Nischay_12089/AppData/Local/Android/Sdk/ndk/29.0.14206865/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android35-clang.cmd".to_string()
-    });
+    let clang = env::var("ANDROID_NDK_CLANG").unwrap_or_else(|_| "aarch64-linux-android35-clang".to_string());
 
     let status = Command::new(&clang)
         .args([
