@@ -209,11 +209,15 @@ and every `hwversion` in the region map resolves). It is skipped when the variab
 Install the binary as `/vendor/bin/hw/android.hardware.thermal-service.qti` and the rc from `deploy/` as
 `/vendor/etc/init/android.hardware.thermal-service.qti.rc`.
 
-- The rc copies mi_thermald's service block: same `charger` and `boot` triggers, `group system`, and
-  `seclabel u:r:mi_thermald:s0`.
-- That domain only works if the binary carries the entrypoint label `u:object_r:mi_thermald_exec:s0`.
-  A `hal_thermal_default_exec` label with the same rc will not transition. The `hal_thermal_default` domain
-  is also denied several sysfs nodes the daemon reads.
+- The rc keeps mi_thermald's triggers (`charger`, `boot`) and `group system`, and declares the four
+  `thermal-engine-v2` client sockets (`thermal-send-client`, `thermal-recv-client`, `thermal-recv-passive-client`,
+  `thermal-send-rule`).
+- The service runs as `u:r:mi_thermald:s0`, so the binary needs the entrypoint label
+  `u:object_r:mi_thermald_exec:s0`. Do not use `vendor_thermal-engine`: that domain may not register `IThermal`,
+  and `system_server` then waits for the HAL forever (the phone stays on the boot logo).
+- Stock policy only lets the camera HAL, perf HAL, `urcc` and `qt` services connect to `vendor_thermal-engine`.
+  Append `deploy/thermal_clients_sepolicy.cil` to `/vendor/etc/selinux/vendor_sepolicy.cil` (init compiles it at boot)
+  so they may connect to `mi_thermald` as well. Test-compile first: a CIL error stops the boot.
 - Remove `mi_thermald`, `thermal-engine-v2` and their rc files, or two services will fight over the same nodes.
 
 Check it on the device:

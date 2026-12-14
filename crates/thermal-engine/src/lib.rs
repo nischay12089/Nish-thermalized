@@ -7,6 +7,7 @@ pub mod algo_monitor;
 pub mod algo_sic;
 pub mod algo_ss;
 pub mod boost;
+pub mod client_server;
 pub mod scene;
 
 use std::fs;
@@ -16,7 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use thermal_config::ConfigRepository;
-use thermal_ffi::{set_system_property, tlog_info};
+use thermal_ffi::tlog_info;
 use thermal_sysfs::{DeviceManager, SensorManager};
 use thermal_types::{
     CoolingDevice, CoolingType, SconfigId, Temperature, TemperatureThreshold, TemperatureType,
@@ -50,6 +51,8 @@ pub struct EngineCore {
     sic_rules: Vec<SicState>,
     virtual_sensors: Vec<String>,
     boost: BoostController,
+    /// State of the ColorOS thermal-client sockets (`client_server`).
+    pub clients: Arc<client_server::ClientServer>,
 
     start_instant: Instant,
     next_virtual_refresh_ms: u64,
@@ -86,13 +89,13 @@ impl EngineCore {
             sic_rules: Vec::new(),
             virtual_sensors,
             boost: BoostController::default(),
+            clients: Arc::default(),
             start_instant: Instant::now(),
             next_virtual_refresh_ms: 0,
             last_scene_check_ms: 0,
             tick_count: 0,
         };
         core.apply_sconfig_switch(init_sc, 0);
-        let _ = set_system_property("vendor.thermal-engine.completed", "1");
         core
     }
 
@@ -311,6 +314,8 @@ impl EngineCore {
             "Rules: monitor={} ss={} sic={}\nDevices off default:\n",
             self.monitors.len(), self.ss_rules.len(), self.sic_rules.len()
         ));
+        out.push_str(&self.clients.status_line());
+        out.push('\n');
         for line in self.devices.summary_lines() {
             out.push_str(&line);
             out.push('\n');
@@ -330,6 +335,10 @@ pub struct ThermalEngineRuntime {
 impl ThermalEngineRuntime {
     pub fn start(callback: Option<HalEventCallback>) -> Arc<Self> {
         let core = Arc::new(Mutex::new(EngineCore::initialize()));
+        #[cfg(unix)]
+        if let Err(e) = client_server::start(core.lock().map(|c| Arc::clone(&c.clients)).unwrap_or_default()) {
+            tlog_info!("thermal client sockets unavailable: {e}");
+        }
         let running = Arc::new(AtomicBool::new(true));
 
         let core_bg = Arc::clone(&core);

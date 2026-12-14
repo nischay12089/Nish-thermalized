@@ -1,0 +1,6 @@
+; The libthermalclient users may connect to the thermal daemon's sockets
+; (stock policy only allows vendor_thermal-engine, a domain without the right to register IThermal).
+(allow hal_urcc_default mi_thermald (unix_stream_socket (connectto)))
+(allow hal_camera mi_thermald (unix_stream_socket (connectto)))
+(allow vendor_qt_service mi_thermald (unix_stream_socket (connectto)))
+(allow vendor_hal_perf_default mi_thermald (unix_stream_socket (connectto)))
