@@ -167,6 +167,12 @@ Every rule of every profile (sensor, device, trigger range, targets, polling) is
 [docs/SCONFIGS.md](docs/SCONFIGS.md), generated from the decrypted configs. Hysteresis (`clr`) and the intermediate
 tiers stay in the config files.
 
+## ColorOS mapping
+
+[docs/COLOROS_MAPPING.md](docs/COLOROS_MAPPING.md) maps every interface `mi_thermald` uses on HyperOS (scenario
+switching, `thermal_message` nodes, actuators, client sockets, charging, brightness, SELinux) to its ColorOS 17
+counterpart, with what is done, what is only code, and what is not ported.
+
 ## Layout
 
 ```
