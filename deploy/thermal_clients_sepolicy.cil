@@ -23,3 +23,9 @@
 (allow mi_thermald system_userdir_file_202404 (dir (search)))
 ; ...and watch its files/ folder (inotify needs read + watch), so a profile change applies at once instead of on the 2 s poll.
 (allow mi_thermald privapp_data_file_202404 (dir (read watch)))
+
+; The HAL rc (run by vendor_init) releases msm_performance's cpu_max_freq and makes it read-only, so CPU caps
+; come only from this engine's profiles. URCC is root without dac_override: its writes are then refused
+; (one denial per write, hence the dontaudit).
+(allow vendor_init_202404 vendor_sysfs_msm_perf (file (open write getattr setattr)))
+(dontaudit hal_urcc_default self (capability (dac_override)))

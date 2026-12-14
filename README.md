@@ -257,6 +257,13 @@ Install the binary as `/vendor/bin/hw/android.hardware.thermal-service.qti` and 
   so they may connect to `mi_thermald` as well. Test-compile first: a CIL error stops the boot.
 - Remove `mi_thermald`, `thermal-engine-v2` and their rc files, or two services will fight over the same nodes.
 - Install `deploy/scene.json` as `/vendor/etc/scene.json` (see [scene.json](#scenejson-foreground-app---sconfig)); it is optional, the binary has a built-in copy.
+- CPU caps come only from the profiles. ColorOS' URCC (`vendor.oplus.hardware.urcc-service`) otherwise caps every
+  cluster on its own through `/sys/kernel/msm_performance/parameters/cpu_max_freq` (prime core held at 1.36-1.48 GHz
+  under load). At `sys.boot_completed` the rc sets that node to each cluster's hardware max and makes it read-only;
+  URCC is root without `dac_override`, so its writes are refused. The rc runs as `vendor_init`, which needs the
+  `vendor_sysfs_msm_perf` rule in `thermal_clients_sepolicy.cil`. The values in the rc are SM8735's.
+- `deploy/targetresourceconfigs.xml` replaces `/vendor/etc/perf/targetresourceconfigs.xml`: the stock file disables
+  the L3 gold `min_freq` resource [0xD, 0x20] for every target while this chip's scroll boosts request it.
 
 Check it on the device:
 

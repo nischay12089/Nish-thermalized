@@ -294,22 +294,12 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// Reads the top foreground package using `/dev/cpuset/top-app/cgroup.procs` and
 /// ColorOS `/proc/oplus_power/top_process`.
 fn detect_foreground_package() -> String {
-    // 1. Check /dev/cpuset/top-app/cgroup.procs (exact foreground app PIDs)
+    // 1. /dev/cpuset/top-app/cgroup.procs: the focused app is its app-uid process at oom_score_adj 0.
     if let Ok(procs) = fs::read_to_string("/dev/cpuset/top-app/cgroup.procs") {
-        // Walk in reverse (newest/active UI process last)
-        for pid_str in procs.lines().rev() {
-            let pid = pid_str.trim();
-            if pid.is_empty() {
-                continue;
-            }
-            let cmd_path = format!("/proc/{pid}/cmdline");
-            if let Ok(raw) = fs::read(&cmd_path) {
-                let first = raw.split(|&b| b == 0).next().unwrap_or(&[]);
-                let pkg = String::from_utf8_lossy(first).trim().to_string();
-                if is_app_package(&pkg) {
-                    return pkg;
-                }
-            }
+        let top: Vec<TopProc> = procs.lines().filter_map(|pid| read_top_proc(pid.trim())).collect();
+        let pkg = pick_foreground(&top);
+        if !pkg.is_empty() {
+            return pkg;
         }
     }
 
@@ -331,6 +321,30 @@ fn detect_foreground_package() -> String {
     }
 
     String::new()
+}
+
+/// One `top-app` process: `(uid, oom_score_adj, first cmdline argument)`.
+type TopProc = (u32, i32, String);
+
+/// `top-app` also holds the app's isolated WebView/sandbox processes (uid 99000..99999, adj 1), the keyboard
+/// (adj 100) and system processes. The focused app is the installed-app process (uid 10000..19999 of any user)
+/// at adj 0; the newest pid wins a tie.
+fn pick_foreground(procs: &[TopProc]) -> String {
+    procs
+        .iter()
+        .rev()
+        .find(|(uid, adj, name)| (10000..=19999).contains(&(uid % 100000)) && *adj == 0 && is_app_package(name))
+        .map(|(_, _, name)| name.clone())
+        .unwrap_or_default()
+}
+
+fn read_top_proc(pid: &str) -> Option<TopProc> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let uid = status.lines().find_map(|l| l.strip_prefix("Uid:"))?.split_whitespace().next()?.parse().ok()?;
+    let adj = fs::read_to_string(format!("/proc/{pid}/oom_score_adj")).ok()?.trim().parse().ok()?;
+    let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let name = String::from_utf8_lossy(raw.split(|&b| b == 0).next().unwrap_or(&[])).trim().to_string();
+    Some((uid, adj, name))
 }
 
 fn is_app_package(pkg: &str) -> bool {
@@ -714,6 +728,24 @@ mod tests {
         m.reload_scene_config();
         assert_eq!(sc(&m), 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn foreground_is_the_app_process_at_adj_zero_not_the_newest_pid() {
+        let p = |uid, adj, name: &str| (uid, adj, name.to_string());
+        // Order of /dev/cpuset/top-app/cgroup.procs from a real run: the sandbox is the newest pid.
+        let top = [
+            p(1000, -900, "system_server"),
+            p(10448, 0, "skynet.cputhrottlingtest"),
+            p(10311, 100, "com.google.android.inputmethod.latin"),
+            p(99048, 1, "com.google.android.webview:sandboxed_process0:org.chromium.content.app"),
+        ];
+        assert_eq!(pick_foreground(&top), "skynet.cputhrottlingtest");
+        // Isolated uid at adj 0 is still not an app; another user's app (uid 1010448) counts.
+        assert_eq!(pick_foreground(&[p(99001, 0, "com.example.sandbox:isolated")]), "");
+        assert_eq!(pick_foreground(&[p(1010448, 0, "com.pubg.imobile")]), "com.pubg.imobile");
+        // Launcher at adj 0 is skipped by name, nothing else focused.
+        assert_eq!(pick_foreground(&[p(10120, 0, "com.oplus.launcher")]), "");
     }
 
     #[test]

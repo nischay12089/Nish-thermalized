@@ -11,6 +11,13 @@ on property:sys.boot_completed=1
     start vendor.thermal-hal
     # thermal-engine-v2 sets this once its rules are loaded; init does it here.
     setprop vendor.thermal-engine.completed 1
+    # CPU caps come only from this engine's profiles (thermal_message/cpu_limits). URCC caps every cluster
+    # on its own through msm_performance (prime core held at 1.36-1.48 GHz under load); release its caps to
+    # each cluster's hardware max and make the node read-only: URCC is root without dac_override, so its
+    # writes are refused. cpu_min_freq (touch/launch boosts) is left alone. SM8735 hardware max values.
+    chmod 0644 /sys/kernel/msm_performance/parameters/cpu_max_freq
+    write /sys/kernel/msm_performance/parameters/cpu_max_freq "0:2016000 1:2016000 2:3014400 3:3014400 4:3014400 5:2803200 6:2803200 7:3206400"
+    chmod 0444 /sys/kernel/msm_performance/parameters/cpu_max_freq
 
 service vendor.thermal-hal /vendor/bin/hw/android.hardware.thermal-service.qti
     interface aidl android.hardware.thermal.IThermal/default

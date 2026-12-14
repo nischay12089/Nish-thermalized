@@ -65,6 +65,14 @@ the [README](../README.md#sensor-detection). Board temperature comes from `therm
 which ColorOS libraries also read (`libcameraopt`, `libmicamera_hal_core`, `libcamlog`, `displayfeature`,
 `libqcodec2_*filter`, `com.qualcomm.mcx.policy.mfl`).
 
+CPU frequency caps outside the engine: the effective cap is the lowest of all kernel frequency requests, listed
+with their owner in `/proc/oplus_freqreq_monitor/fqm_dump`. Under a CPU stress test (engine on `nolimits`, no cap of
+its own) URCC's worker held `msm_performance` `cpu_max_freq` at `0:1286400 … 2:1920000 … 7:1478400`, lowering it in
+steps as the die heated (prime core down to 1228-1363 MHz). The engine's own caps go through
+`thermal_message/cpu_limits` (`mi_thermal_interface`). The rc now releases URCC's node to hardware max and makes it
+read-only (**done**: after the flash the prime core held 3014-3168 MHz under the same test, die 93-95 °C; the last step
+below 3206 MHz is `tgame`'s own `cpu-cluster3` rule). `cpu_min_freq` boosts are untouched.
+
 ## 4. Client sockets (`thermal-engine-v2`)
 
 `init` creates the sockets from the rc; the service calls `listen()` itself. Frame: 0x3ce0 bytes, `msg_type` at
