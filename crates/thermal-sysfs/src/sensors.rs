@@ -88,7 +88,6 @@ pub struct SensorManager {
     /// 3-sample history per sensor name (in millidegrees C or raw integer units for `BAT_SOC`)
     history: HashMap<String, SensorSample>,
     /// Dynamic polling interval overrides set by `[MONITOR-SENSOR0]`
-    dynamic_polling_ms: HashMap<String, u32>,
     /// AIDL-exposed sensors (stock QTI HAL table for SoC id 655)
     hal_entries: Vec<HalSensorEntry>,
 }
@@ -122,7 +121,6 @@ impl SensorManager {
             simulated_defs: HashMap::new(),
             virtual_defs: HashMap::new(),
             history: HashMap::new(),
-            dynamic_polling_ms: HashMap::new(),
             hal_entries: build_hal_sensor_table(),
         }
     }
@@ -158,15 +156,7 @@ impl SensorManager {
         self.refresh_virtual_and_simulated();
     }
 
-    pub fn set_dynamic_sensor_polling(&mut self, sensor: &str, polling_ms: u32) -> bool {
-        let prev = self.dynamic_polling_ms.insert(sensor.to_string(), polling_ms);
-        prev != Some(polling_ms)
-    }
-
     pub fn effective_sensor_polling_ms(&self, sensor: &str) -> u32 {
-        if let Some(&p) = self.dynamic_polling_ms.get(sensor) {
-            return p;
-        }
         if let Some(v) = self.virtual_defs.get(sensor) {
             return v.polling_ms;
         }

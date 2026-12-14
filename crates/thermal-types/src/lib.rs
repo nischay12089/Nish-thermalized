@@ -192,32 +192,6 @@ pub struct SconfigId(pub i32);
 
 impl SconfigId {
     pub const NORMAL: Self = Self(0);
-    pub const HUANJI: Self = Self(1);
-    pub const DOLBY_VISION: Self = Self(4);
-    pub const PHONE: Self = Self(5);
-    pub const NOLIMITS: Self = Self(6);
-    pub const CLASS0: Self = Self(7);
-    pub const YOUTUBE: Self = Self(8);
-    pub const ARVR: Self = Self(9);
-    pub const NAVIGATION: Self = Self(10);
-    pub const VIDEO: Self = Self(11);
-    pub const VIDEOCHAT: Self = Self(14);
-    pub const CAMERA: Self = Self(15);
-    pub const CAMERA_4K: Self = Self(16);
-    pub const TGAME: Self = Self(18);
-    pub const MGAME: Self = Self(19);
-    pub const YUANSHEN: Self = Self(20);
-    pub const XINGTIE: Self = Self(25);
-    pub const HIGHFPS: Self = Self(26);
-    pub const CHARGE: Self = Self(27);
-    pub const PER_NORMAL: Self = Self(50);
-    pub const PER_CLASS0: Self = Self(57);
-    pub const PER_NAVIGATION: Self = Self(60);
-    pub const PER_VIDEO: Self = Self(61);
-    pub const HP_NORMAL: Self = Self(500);
-    pub const HP_MGAME: Self = Self(501);
-    pub const CGAME: Self = Self(700);
-    pub const RECHARGE: Self = Self(703);
 
     pub fn label(self) -> &'static str {
         match self.0 {
