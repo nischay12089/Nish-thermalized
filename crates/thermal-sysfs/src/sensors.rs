@@ -1,7 +1,6 @@
-//! POCO F7 (`onyx`, SM8735, SoC ID `655`) sensor registry, sysfs reader,
-//! `VIRTUAL-SENSOR0` 7-zone weighted skin estimator with 3-sample history,
-//! ColorOS Horae shell-zone sync, and AIDL `Temperature` / `TemperatureThreshold`
-//! severity evaluator.
+//! Sensor registry: kernel thermal zones, mi_thermald virtual/simulated sensors
+//! (`virtual_read_temp`, 3-sample history) and the AIDL `Temperature` /
+//! `TemperatureThreshold` view whose thresholds come from the stock QTI HAL tables.
 
 use std::collections::HashMap;
 use std::fs;
@@ -13,7 +12,6 @@ use thermal_types::{
 };
 
 const NAN: f32 = f32::NAN;
-const CLEAR_HYSTERESIS_C: f32 = 2.0;
 
 #[derive(Debug, Clone)]
 pub struct SensorSample {
@@ -73,6 +71,8 @@ struct HalSensorEntry {
     hot_thresholds: [f32; THROTTLING_SEVERITY_COUNT],
     cold_thresholds: [f32; THROTTLING_SEVERITY_COUNT],
     positive_logic: bool,
+    /// Stock `estimateSeverity` hysteresis in the unit of the reported value.
+    hysteresis: f32,
     last_severity: ThrottlingSeverity,
 }
 
@@ -89,7 +89,7 @@ pub struct SensorManager {
     history: HashMap<String, SensorSample>,
     /// Dynamic polling interval overrides set by `[MONITOR-SENSOR0]`
     dynamic_polling_ms: HashMap<String, u32>,
-    /// AIDL HAL exposed sensors for POCO F7 (`onyx`, SM8735)
+    /// AIDL-exposed sensors (stock QTI HAL table for SoC id 655)
     hal_entries: Vec<HalSensorEntry>,
 }
 
@@ -123,12 +123,20 @@ impl SensorManager {
             virtual_defs: HashMap::new(),
             history: HashMap::new(),
             dynamic_polling_ms: HashMap::new(),
-            hal_entries: build_onyx_hal_sensor_table(),
+            hal_entries: build_hal_sensor_table(),
         }
     }
 
     pub fn zone_count(&self) -> usize {
         self.tz_ids.len()
+    }
+
+    /// `true` when `name` is a kernel zone, a configured virtual sensor, or a simulated sensor
+    /// (mi_thermald `filter_invalid_tci` check 2: rules on unknown sensors are dropped).
+    pub fn has_sensor(&self, name: &str) -> bool {
+        self.tz_ids.contains_key(name)
+            || self.virtual_defs.contains_key(name)
+            || self.simulated_defs.contains_key(name)
     }
 
     pub fn zone_id(&self, tz_type: &str) -> Option<usize> {
@@ -151,9 +159,8 @@ impl SensorManager {
     }
 
     pub fn set_dynamic_sensor_polling(&mut self, sensor: &str, polling_ms: u32) -> bool {
-        let clamped = polling_ms.clamp(500, 30_000);
-        let prev = self.dynamic_polling_ms.insert(sensor.to_string(), clamped);
-        prev != Some(clamped)
+        let prev = self.dynamic_polling_ms.insert(sensor.to_string(), polling_ms);
+        prev != Some(polling_ms)
     }
 
     pub fn effective_sensor_polling_ms(&self, sensor: &str) -> u32 {
@@ -172,8 +179,7 @@ impl SensorManager {
     /// Reads a raw physical thermal zone or special sensor in millidegrees C (or raw units).
     pub fn read_physical_raw(&self, name: &str) -> Option<i32> {
         if name == "battery" {
-            // Prefer /sys/class/power_supply/battery/temp (tenths of °C -> mC) because
-            // thermal_zone53 (`battery`) on ColorOS onyx has mode=disabled.
+            // /sys/class/power_supply/battery/temp is tenths of °C; the `battery` zone reports mode=disabled.
             if let Some(tenths) = read_int_file(Path::new("/sys/class/power_supply/battery/temp")) {
                 if (-400..=1500).contains(&tenths) {
                     return Some(tenths * 100);
@@ -213,7 +219,7 @@ impl SensorManager {
     }
 
     /// Refreshes all simulated (`BAT_SOC`, `TEMP_AWARE`) and virtual (`VIRTUAL-SENSOR0`)
-    /// sensors, updating their 3-sample ring history and syncing ColorOS Horae nodes.
+    /// sensors, updating their 3-sample history.
     pub fn refresh_virtual_and_simulated(&mut self) {
         let sim_list: Vec<SimulatedSensorDef> = self.simulated_defs.values().cloned().collect();
         for sim in sim_list {
@@ -223,30 +229,26 @@ impl SensorManager {
             self.history.entry(sim.name).or_default().push(val);
         }
 
+        let comp = read_int_file(Path::new("/sys/class/thermal/thermal_message/board_sensor_temp_comp")).unwrap_or(0);
         let virt_list: Vec<VirtualSensorDef> = self.virtual_defs.values().cloned().collect();
         for virt in virt_list {
             let mut acc: i64 = 0;
-            let mut valid_any = false;
             for (sname, &w) in virt.sensors.iter().zip(virt.weights.iter()) {
-                if let Some(t) = self.read_physical_raw(sname) {
-                    acc += w * (t as i64);
-                    valid_any = true;
+                if w == 0 {
+                    continue;
                 }
+                let mut t = self.read_physical_raw(sname).unwrap_or(0);
+                if matches!(t, -40_000 | 125_000 | 0) {
+                    // mi_thermald re-reads once when a zone reports an invalid sentinel
+                    t = self.read_physical_raw(sname).unwrap_or(t);
+                }
+                acc += w * t as i64;
             }
-            let computed_mc = if valid_any && virt.weight_sum != 0 {
-                ((acc / virt.weight_sum) as i32) + virt.compensation_mc
-            } else {
-                self.read_physical_raw("quiet_therm").unwrap_or(34_000)
-            };
-            let clamped_mc = computed_mc.clamp(0, 125_000);
-            self.history
-                .entry(virt.name.clone())
-                .or_default()
-                .push(clamped_mc);
-
-            if virt.name == "VIRTUAL-SENSOR0" {
-                self.sync_coloros_horae_skin(clamped_mc);
+            if virt.weight_sum == 0 {
+                continue;
             }
+            let temp = (acc / virt.weight_sum) as i32 + virt.compensation_mc + comp;
+            self.history.entry(virt.name.clone()).or_default().push(temp);
         }
     }
 
@@ -263,9 +265,11 @@ impl SensorManager {
                 return h.last_mc;
             }
         }
-        let val = self.read_physical_raw(name).unwrap_or(34_000);
-        self.history.entry(name.to_string()).or_default().push(val);
-        val
+        let h = self.history.entry(name.to_string()).or_default();
+        if let Some(val) = self.tz_temp_paths.get(name).and_then(|p| read_int_file(p)) {
+            h.push(val);
+        }
+        h.last_mc
     }
 
     /// Returns the 3-tap sample history `(last_temp, lastx2_temp, lastx3_temp)` for SIC/PID/forecast.
@@ -283,21 +287,6 @@ impl SensorManager {
         let horizon = (forecast_seconds.clamp(0, 60)) as f32;
         let predicted_mc = (sample.last_mc as f32 + slope_mc_per_s * horizon).clamp(0.0, 120_000.0);
         predicted_mc / 1000.0
-    }
-
-    /// Syncs `VIRTUAL-SENSOR0` into Xiaomi `board_sensor_temp` and ColorOS Horae `shell_*`
-    /// `emul_temp` nodes if writable so ColorOS `horae` and `ThermalManagerService` stay aligned.
-    fn sync_coloros_horae_skin(&self, skin_mc: i32) {
-        let s = skin_mc.to_string();
-        let _ = fs::write("/sys/class/thermal/thermal_message/board_sensor_temp", &s);
-        for shell in &["shell_front", "shell_frame", "shell_back"] {
-            if let Some(&id) = self.tz_ids.get(*shell) {
-                let emul = format!("/sys/class/thermal/thermal_zone{id}/emul_temp");
-                if Path::new(&emul).exists() {
-                    let _ = fs::write(emul, &s);
-                }
-            }
-        }
     }
 
     fn read_hal_value(&mut self, src: &HalSensorSource) -> Option<f32> {
@@ -351,6 +340,7 @@ impl SensorManager {
                 &entry.hot_thresholds,
                 &entry.cold_thresholds,
                 entry.positive_logic,
+                entry.hysteresis,
                 entry.last_severity,
             );
             let sev_changed = new_sev != entry.last_severity;
@@ -374,7 +364,7 @@ impl SensorManager {
         (out, changed)
     }
 
-    /// Returns static AIDL `TemperatureThreshold` entries for POCO F7 (`onyx`, SM8735).
+    /// Returns the AIDL `TemperatureThreshold` entries.
     pub fn read_aidl_thresholds(
         &self,
         filter_type: Option<TemperatureType>,
@@ -396,44 +386,30 @@ impl SensorManager {
     }
 }
 
+/// Stock QTI HAL `estimateSeverity`: scan SHUTDOWN..NONE, applying hysteresis to levels
+/// at or below the current one.
 fn compute_severity(
     val: f32,
     hot: &[f32; THROTTLING_SEVERITY_COUNT],
     cold: &[f32; THROTTLING_SEVERITY_COUNT],
     positive_logic: bool,
+    hysteresis: f32,
     prev: ThrottlingSeverity,
 ) -> ThrottlingSeverity {
-    let mut sev_idx = 0usize;
-    if positive_logic {
-        for i in (1..THROTTLING_SEVERITY_COUNT).rev() {
-            let th = hot[i];
-            if th.is_nan() {
-                continue;
-            }
-            let eff = if (prev as usize) >= i {
-                th - CLEAR_HYSTERESIS_C.min(th * 0.05)
-            } else {
-                th
-            };
-            if val >= eff {
-                sev_idx = i;
-                break;
-            }
-        }
-    } else {
-        for i in (1..THROTTLING_SEVERITY_COUNT).rev() {
-            let th = cold[i];
-            if th.is_nan() {
-                continue;
-            }
-            let eff = if (prev as usize) >= i { th + 0.05 } else { th };
-            if val <= eff {
-                sev_idx = i;
-                break;
-            }
+    for lvl in (1..THROTTLING_SEVERITY_COUNT).rev() {
+        let gated = lvl <= prev as usize;
+        let hit = if positive_logic {
+            let t = hot[lvl];
+            !t.is_nan() && val >= if gated { t - hysteresis } else { t }
+        } else {
+            let t = cold[lvl];
+            !t.is_nan() && val <= if gated { t + hysteresis } else { t }
+        };
+        if hit {
+            return ThrottlingSeverity::from_index(lvl);
         }
     }
-    ThrottlingSeverity::from_index(sev_idx)
+    ThrottlingSeverity::None
 }
 
 pub fn read_int_file(path: &Path) -> Option<i32> {
@@ -441,90 +417,55 @@ pub fn read_int_file(path: &Path) -> Option<i32> {
     s.trim().parse::<i32>().ok()
 }
 
-fn hot_4(sev: f32, crit: f32, emerg: f32, shut: f32) -> [f32; 7] {
-    [NAN, NAN, NAN, sev, crit, emerg, shut]
+/// `[NONE, LIGHT, MODERATE, SEVERE, CRITICAL, EMERGENCY, SHUTDOWN]` with only SEVERE and SHUTDOWN set,
+/// as the stock QTI HAL tables define for CPU/GPU/NPU/battery/BCL sensors.
+fn sev_shut(severe: f32, shutdown: f32) -> [f32; 7] {
+    [NAN, NAN, NAN, severe, NAN, NAN, shutdown]
 }
 
-fn build_onyx_hal_sensor_table() -> Vec<HalSensorEntry> {
+/// Stock `android.hardware.thermal-service.qti` table for SoC id 655 (`g_soc_therm_map`) plus the
+/// common battery / vbat / socd entries every non-automotive target gets. Temperatures in °C.
+fn build_hal_sensor_table() -> Vec<HalSensorEntry> {
     let no_cold = [NAN; 7];
-    let cpu_hot = hot_4(95.0, 105.0, 115.0, 125.0);
-    let gpu_hot = hot_4(95.0, 105.0, 115.0, 125.0);
-    let npu_hot = hot_4(95.0, 105.0, 115.0, 125.0);
-    let skin_hot = [NAN, 39.0, 42.0, 45.0, 48.0, 51.0, 90.0];
-
     let mut v = Vec::new();
     let mut push = |label: &'static str,
                     temp_type: TemperatureType,
                     source: HalSensorSource,
-                    hot_thresholds: [f32; 7],
-                    cold_thresholds: [f32; 7],
-                    positive_logic: bool| {
+                    hot: [f32; 7],
+                    cold: [f32; 7],
+                    positive_logic: bool,
+                    hysteresis: f32| {
         v.push(HalSensorEntry {
-            label,
-            temp_type,
-            source,
-            hot_thresholds,
-            cold_thresholds,
-            positive_logic,
-            last_severity: ThrottlingSeverity::None,
+            label, temp_type, source, hot_thresholds: hot, cold_thresholds: cold,
+            positive_logic, hysteresis, last_severity: ThrottlingSeverity::None,
         });
     };
+    let silicon = sev_shut(105.0, 125.0);
 
-    // 8 Logical CPU cores mapped to exact SM8735 TSENS zones on POCO F7 (onyx)
-    push("CPU0", TemperatureType::Cpu, HalSensorSource::MaxZonesMc(vec!["cpu-0-0-0"]), cpu_hot, no_cold, true);
-    push("CPU1", TemperatureType::Cpu, HalSensorSource::MaxZonesMc(vec!["cpu-0-1-0"]), cpu_hot, no_cold, true);
-    push("CPU2", TemperatureType::Cpu, HalSensorSource::MaxZonesMc(vec!["cpu-1-0-0", "cpu-1-0-1"]), cpu_hot, no_cold, true);
-    push("CPU3", TemperatureType::Cpu, HalSensorSource::MaxZonesMc(vec!["cpu-1-1-0", "cpu-1-1-1"]), cpu_hot, no_cold, true);
-    push("CPU4", TemperatureType::Cpu, HalSensorSource::MaxZonesMc(vec!["cpu-1-2-0", "cpu-1-2-1"]), cpu_hot, no_cold, true);
-    push("CPU5", TemperatureType::Cpu, HalSensorSource::MaxZonesMc(vec!["cpu-1-3-0", "cpu-1-3-1"]), cpu_hot, no_cold, true);
-    push("CPU6", TemperatureType::Cpu, HalSensorSource::MaxZonesMc(vec!["cpu-1-4-0", "cpu-1-4-1"]), cpu_hot, no_cold, true);
-    push("CPU7", TemperatureType::Cpu, HalSensorSource::MaxZonesMc(vec!["cpu-2-0-0", "cpu-2-0-1", "cpu-2-0-2"]), cpu_hot, no_cold, true);
+    const CPUS: [(&str, &str); 8] = [
+        ("CPU0", "cpu-0-0-0"), ("CPU1", "cpu-0-1-0"), ("CPU2", "cpu-1-0-0"), ("CPU3", "cpu-1-1-0"),
+        ("CPU4", "cpu-1-2-0"), ("CPU5", "cpu-1-3-0"), ("CPU6", "cpu-1-4-0"), ("CPU7", "cpu-2-0-0"),
+    ];
+    for (label, zone) in CPUS {
+        push(label, TemperatureType::Cpu, HalSensorSource::MaxZonesMc(vec![zone]), silicon, no_cold, true, 5.0);
+    }
+    for (label, zone) in [("GPU0", "gpu-0"), ("GPU1", "gpu-1"), ("GPU2", "gpu-2"), ("GPU3", "gpu-3"), ("GPU4", "gpu-4"), ("GPU5", "gpu-5")] {
+        push(label, TemperatureType::Gpu, HalSensorSource::MaxZonesMc(vec![zone]), silicon, no_cold, true, 5.0);
+    }
+    // Stock labels (including the nsp3/nsp4 numbering for the HMX zones) are kept as shipped.
+    for (label, zone) in [("nsp0", "nsphvx-0"), ("nsp1", "nsphvx-1"), ("nsp3", "nsphmx-0"), ("nsp4", "nsphmx-1")] {
+        push(label, TemperatureType::Npu, HalSensorSource::MaxZonesMc(vec![zone]), silicon, no_cold, true, 5.0);
+    }
 
-    // 6 GPU TSENS zones (`gpu-0..5` on SM8735)
-    push("GPU0", TemperatureType::Gpu, HalSensorSource::MaxZonesMc(vec!["gpu-0"]), gpu_hot, no_cold, true);
-    push("GPU1", TemperatureType::Gpu, HalSensorSource::MaxZonesMc(vec!["gpu-1"]), gpu_hot, no_cold, true);
-    push("GPU2", TemperatureType::Gpu, HalSensorSource::MaxZonesMc(vec!["gpu-2"]), gpu_hot, no_cold, true);
-    push("GPU3", TemperatureType::Gpu, HalSensorSource::MaxZonesMc(vec!["gpu-3"]), gpu_hot, no_cold, true);
-    push("GPU4", TemperatureType::Gpu, HalSensorSource::MaxZonesMc(vec!["gpu-4"]), gpu_hot, no_cold, true);
-    push("GPU5", TemperatureType::Gpu, HalSensorSource::MaxZonesMc(vec!["gpu-5"]), gpu_hot, no_cold, true);
+    // Stock skin thresholds for SoC 655 target `sys-therm-3`, which this board does not expose;
+    // the mi_thermald skin estimate (`VIRTUAL-SENSOR0`) is used as the skin source instead.
+    push("skin", TemperatureType::Skin, HalSensorSource::VirtualMc("VIRTUAL-SENSOR0"),
+         [NAN, 48.0, 49.0, 50.0, 60.0, 61.0, 90.0], no_cold, true, 2.0);
 
-    // 4 NPU HVX/HMX TSENS zones (`nsphvx-0..1`, `nsphmx-0..1`)
-    push("nsp0", TemperatureType::Npu, HalSensorSource::MaxZonesMc(vec!["nsphvx-0"]), npu_hot, no_cold, true);
-    push("nsp1", TemperatureType::Npu, HalSensorSource::MaxZonesMc(vec!["nsphvx-1"]), npu_hot, no_cold, true);
-    push("nsp2", TemperatureType::Npu, HalSensorSource::MaxZonesMc(vec!["nsphmx-0"]), npu_hot, no_cold, true);
-    push("nsp3", TemperatureType::Npu, HalSensorSource::MaxZonesMc(vec!["nsphmx-1"]), npu_hot, no_cold, true);
-
-    // Skin (`skin` + `VIRTUAL-SENSOR0` backed by calibrated 7-zone weighted formula)
-    push("skin", TemperatureType::Skin, HalSensorSource::VirtualMc("VIRTUAL-SENSOR0"), skin_hot, no_cold, true);
-    push("VIRTUAL-SENSOR0", TemperatureType::Skin, HalSensorSource::VirtualMc("VIRTUAL-SENSOR0"), skin_hot, no_cold, true);
-
-    // Battery & BCL
-    push("battery", TemperatureType::Battery, HalSensorSource::BatteryTempC, hot_4(48.0, 55.0, 60.0, 80.0), no_cold, true);
-    push("batt_therm", TemperatureType::Battery, HalSensorSource::MaxZonesMc(vec!["batt_therm"]), hot_4(48.0, 55.0, 60.0, 80.0), no_cold, true);
-    push("vbat", TemperatureType::BclVoltage, HalSensorSource::BclVoltageV("vbat"), [NAN; 7], [NAN, NAN, NAN, 3.2, NAN, NAN, 3.0], false);
-    push("ibat", TemperatureType::BclCurrent, HalSensorSource::BclCurrentA("pm7550ba-ibat-lvl0"), hot_4(9.0, 10.0, 11.0, 11.5), no_cold, true);
-    push("socd", TemperatureType::BclPercentage, HalSensorSource::BclPercent("socd"), hot_4(90.0, 95.0, 98.0, 99.0), no_cold, true);
-
-    // Board / Subsystem sensors
-    push("conn_therm", TemperatureType::UsbPort, HalSensorSource::MaxZonesMc(vec!["conn_therm"]), hot_4(52.0, 58.0, 65.0, 90.0), no_cold, true);
-    push("conn_therm2", TemperatureType::UsbPort, HalSensorSource::MaxZonesMc(vec!["conn_therm2"]), hot_4(52.0, 58.0, 65.0, 90.0), no_cold, true);
-    push("pa_therm0", TemperatureType::PowerAmplifier, HalSensorSource::MaxZonesMc(vec!["pa_therm0"]), hot_4(55.0, 62.0, 70.0, 95.0), no_cold, true);
-    push("pa_therm1", TemperatureType::PowerAmplifier, HalSensorSource::MaxZonesMc(vec!["pa_therm1"]), hot_4(55.0, 62.0, 70.0, 95.0), no_cold, true);
-    push("display_therm", TemperatureType::Display, HalSensorSource::MaxZonesMc(vec!["display_therm"]), hot_4(48.0, 52.0, 58.0, 85.0), no_cold, true);
-    push("wifi_therm", TemperatureType::Wifi, HalSensorSource::MaxZonesMc(vec!["wifi_therm"]), hot_4(50.0, 55.0, 62.0, 90.0), no_cold, true);
-    push("flash_therm", TemperatureType::Flashlight, HalSensorSource::MaxZonesMc(vec!["flash_therm"]), hot_4(60.0, 65.0, 75.0, 95.0), no_cold, true);
-    push("camera-0", TemperatureType::Camera, HalSensorSource::MaxZonesMc(vec!["camera-0"]), cpu_hot, no_cold, true);
-    push("camera-1", TemperatureType::Camera, HalSensorSource::MaxZonesMc(vec!["camera-1"]), cpu_hot, no_cold, true);
-    push("mdmss-0", TemperatureType::Modem, HalSensorSource::MaxZonesMc(vec!["mdmss-0"]), hot_4(95.0, 102.0, 110.0, 125.0), no_cold, true);
-    push("mdmss-1", TemperatureType::Modem, HalSensorSource::MaxZonesMc(vec!["mdmss-1"]), hot_4(95.0, 102.0, 110.0, 125.0), no_cold, true);
-    push("mdmss-2", TemperatureType::Modem, HalSensorSource::MaxZonesMc(vec!["mdmss-2"]), hot_4(95.0, 102.0, 110.0, 125.0), no_cold, true);
-    push("mdmss-3", TemperatureType::Modem, HalSensorSource::MaxZonesMc(vec!["mdmss-3"]), hot_4(95.0, 102.0, 110.0, 125.0), no_cold, true);
-    push("aoss-0", TemperatureType::Soc, HalSensorSource::MaxZonesMc(vec!["aoss-0"]), cpu_hot, no_cold, true);
-    push("aoss-1", TemperatureType::Soc, HalSensorSource::MaxZonesMc(vec!["aoss-1"]), cpu_hot, no_cold, true);
-    push("cpuss-0-0", TemperatureType::Soc, HalSensorSource::MaxZonesMc(vec!["cpuss-0-0"]), cpu_hot, no_cold, true);
-    push("cpuss-0-1", TemperatureType::Soc, HalSensorSource::MaxZonesMc(vec!["cpuss-0-1"]), cpu_hot, no_cold, true);
-    push("ddr-0", TemperatureType::Soc, HalSensorSource::MaxZonesMc(vec!["ddr-0"]), cpu_hot, no_cold, true);
-    push("video", TemperatureType::Soc, HalSensorSource::MaxZonesMc(vec!["video"]), cpu_hot, no_cold, true);
+    push("battery", TemperatureType::Battery, HalSensorSource::BatteryTempC, sev_shut(80.0, 90.0), no_cold, true, 5.0);
+    push("ibat", TemperatureType::BclCurrent, HalSensorSource::BclCurrentA("pm7550ba-ibat-lvl0"), sev_shut(7.0, 9.0), no_cold, true, 0.005);
+    push("vbat", TemperatureType::BclVoltage, HalSensorSource::BclVoltageV("vbat"), [NAN; 7], [NAN, NAN, NAN, 3.2, NAN, NAN, 3.0], false, 0.005);
+    push("socd", TemperatureType::BclPercentage, HalSensorSource::BclPercent("socd"), sev_shut(90.0, 99.0), no_cold, true, 5.0);
 
     v
 }

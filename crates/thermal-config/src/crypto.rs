@@ -3,8 +3,8 @@
 //!
 //! Supports:
 //! 1. Automatic plaintext detection (e.g. `thermal-in-chg-only.conf`, `thermald-devices.conf`).
-//! 2. Xiaomi ODM/vendor standard key/IV (`b"thermalopenssl.h"` / `b"thermalopenssl.h"`).
-//! 3. Xiaomi white-box unwrapped AES-128 key (`6bc1bee22e409f96e93d7e117393172a`).
+//! 2. mi_thermald's static key/IV (`aes_key` / `aes_iv` = `b"thermalopenssl.h"`), verified
+//!    against every `/odm/etc/thermal-*.conf` on the device.
 
 const SBOX: [u8; 256] = [
     0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
@@ -40,11 +40,6 @@ const INV_SHIFT_ROWS: [usize; 16] = [0, 13, 10, 7, 4, 1, 14, 11, 8, 5, 2, 15, 12
 
 pub const XIAOMI_DEFAULT_KEY: &[u8; 16] = b"thermalopenssl.h";
 pub const XIAOMI_DEFAULT_IV: &[u8; 16] = b"thermalopenssl.h";
-pub const XIAOMI_WHITEBOX_KEY: [u8; 16] = [
-    0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96,
-    0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a,
-];
-
 #[inline]
 fn xtime(a: u8) -> u8 {
     if (a & 0x80) != 0 {
@@ -188,18 +183,10 @@ pub fn decode_thermal_config_bytes(raw: &[u8]) -> Result<String, String> {
             .map_err(|e| format!("invalid UTF-8 in plaintext config: {e}"));
     }
 
-    let candidates: &[(&[u8; 16], &[u8; 16])] = &[
-        (XIAOMI_DEFAULT_KEY, XIAOMI_DEFAULT_IV),
-        (&XIAOMI_WHITEBOX_KEY, XIAOMI_DEFAULT_IV),
-        (&XIAOMI_WHITEBOX_KEY, &XIAOMI_WHITEBOX_KEY),
-    ];
-
-    for (key, iv) in candidates {
-        if let Some(pt) = aes128_cbc_decrypt(raw, key, iv) {
-            if looks_like_plaintext_config(&pt) {
-                return String::from_utf8(pt)
-                    .map_err(|e| format!("decrypted config invalid UTF-8: {e}"));
-            }
+    if let Some(pt) = aes128_cbc_decrypt(raw, XIAOMI_DEFAULT_KEY, XIAOMI_DEFAULT_IV) {
+        if looks_like_plaintext_config(&pt) {
+            return String::from_utf8(pt)
+                .map_err(|e| format!("decrypted config invalid UTF-8: {e}"));
         }
     }
 

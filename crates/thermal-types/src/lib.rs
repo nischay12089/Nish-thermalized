@@ -305,9 +305,7 @@ pub struct MonitorRule {
     pub reverse: bool,
 }
 
-/// Step-Wise (`algo_type ss`) rule supporting both Xiaomi discrete table stepping
-/// (`trig[]` / `clr[]` / `targets[][]` stepping 1 available frequency level per tick)
-/// and QTI setpoint-based step-wise (`set_point` / `set_point_clr` / `time_constant`).
+/// Step-Wise (`algo_type ss`) rule: discrete `trig[]` / `clr[]` / `targets[][]` table.
 #[derive(Debug, Clone)]
 pub struct StepWiseRule {
     pub name: String,
@@ -318,26 +316,6 @@ pub struct StepWiseRule {
     pub clr: Vec<i32>,
     pub targets: Vec<Vec<i64>>,
     pub reverse: bool,
-    pub qti_set_point: Option<(i32, i32, i32)>, // (set_point_mc, set_point_clr_mc, device_max_limit)
-}
-
-/// Closed-loop PID controller (`algo_type pid` from `thermal-engine-v2`).
-#[derive(Debug, Clone)]
-pub struct PidRule {
-    pub name: String,
-    pub sensor: String,
-    pub device: String,
-    pub polling_ms: u32,
-    pub set_point_mc: i32,
-    pub set_point_clr_mc: i32,
-    pub p_const: f32,
-    pub i_const: f32,
-    pub d_const: f32,
-    pub err_weight: f32,
-    pub i_samples: usize,
-    pub dev_units_per_calc: i64,
-    pub freq_scale: f32,
-    pub max_limit: Option<i64>,
 }
 
 /// Xiaomi Smart Incremental Charging (`algo_type sic`) 3-tap incremental PID rule.
@@ -361,21 +339,6 @@ pub struct SicRule {
     pub reverse: bool,
 }
 
-/// Persistent delayed countdown rule (`algo_type chrono`) surviving `sconfig` switches.
-#[derive(Debug, Clone)]
-pub struct ChronoRule {
-    pub name: String,
-    pub sensor: String,
-    pub devices: Vec<String>,
-    pub polling_ms: u32,
-    pub trig: Vec<i32>,
-    pub clr: Vec<i32>,
-    /// Delay per tier in minutes (`delay_mins * 60` seconds).
-    pub delay_mins: Vec<u32>,
-    pub targets: Vec<Vec<i64>>,
-    pub reverse: bool,
-}
-
 /// Complete parsed thermal profile for an active `sconfig` scenario.
 #[derive(Debug, Clone, Default)]
 pub struct ThermalProfile {
@@ -385,9 +348,7 @@ pub struct ThermalProfile {
     pub virtual_sensors: Vec<VirtualSensorDef>,
     pub monitor_rules: Vec<MonitorRule>,
     pub ss_rules: Vec<StepWiseRule>,
-    pub pid_rules: Vec<PidRule>,
     pub sic_rules: Vec<SicRule>,
-    pub chrono_rules: Vec<ChronoRule>,
 }
 
 /// Cooling device descriptor from `thermald-devices.conf` + built-in POCO F7 nodes.
