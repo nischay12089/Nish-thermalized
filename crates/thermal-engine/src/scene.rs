@@ -74,19 +74,21 @@ impl ColorOsSceneManager {
     /// Polls hardware/ColorOS state and returns `Some((new_sconfig, new_power_mode))`
     /// whenever the active thermal profile needs to hot-switch.
     pub fn refresh(&mut self, force_initial: bool) -> Option<(SconfigId, PowerMode)> {
-        self.usb_online = read_int_file(Path::new("/sys/class/oplus_chg/usb/online"))
-            .or_else(|| read_int_file(Path::new("/sys/class/thermal/thermal_message/usb_online")))
-            .unwrap_or(0)
+        // `usb_monitor`: an unreadable node is state -22, which still counts as online.
+        self.usb_online = read_int_file(Path::new("/sys/class/thermal/thermal_message/usb_online"))
+            .unwrap_or(-22)
             != 0;
 
         self.screen_on = read_int_file(Path::new("/sys/class/thermal/thermal_message/screen_state"))
             .unwrap_or(1)
             != 0;
 
-        self.charger_temp_mc =
+        // `charger_temp_thread`: a value in 0..=8 is a level in degC; anything else is ignored.
+        if let Some(level @ 0..=8) =
             read_int_file(Path::new("/sys/class/thermal/thermal_message/charger_temp"))
-                .unwrap_or(0)
-                .max(0);
+        {
+            self.charger_temp_mc = level as i32 * 1000;
+        }
 
         self.cpu_nolimit_temp_mc =
             read_int_file(Path::new("/sys/class/thermal/thermal_message/cpu_nolimit_temp"))
