@@ -1,12 +1,9 @@
-//! Core domain types for POCO F7 (`onyx`, Snapdragon 8s Gen 4 / SM8735, SoC ID `655`)
-//! running ColorOS 17:
+//! Core domain types shared by the thermal crates:
 //! - Frozen AOSP AIDL `android.hardware.thermal` V2/V3 types (`TemperatureType`,
-//!   `ThrottlingSeverity`, `CoolingType`, `Temperature`, `TemperatureThreshold`,
-//!   `CoolingDevice`).
-//! - ColorOS 17 power modes (`PowerMode`) & Xiaomi `sconfig` scenario IDs (`SconfigScenario`).
-//! - Unified thermal configuration & algorithm AST supporting Xiaomi `mi_thermald`
-//!   (`simulated`, `Virtual`, `monitor`, `ss`, `sic`, `chrono`, `boost`, `dynamic_ttj`)
-//!   and QTI `thermal-engine-v2` (`pid`, `ss`, `monitor`, `virtual`) rules.
+//!   `ThrottlingSeverity`, `CoolingType`, `Temperature`, `TemperatureThreshold`, `CoolingDevice`).
+//! - ColorOS power modes (`PowerMode`) and mi_thermald `sconfig` scenario ids (`SconfigId`).
+//! - The parsed mi_thermald profile: simulated / virtual sensors and the `monitor`, `ss` and
+//!   `sic` rules.
 
 /// Frozen AIDL `android.hardware.thermal.TemperatureType` (V2/V3).
 #[repr(i32)]
@@ -179,15 +176,6 @@ pub enum PowerMode {
 }
 
 impl PowerMode {
-    /// Maps power mode to `thermalbreakboostconfig.xml` target index (`Target0`, `Target1`, `Target2`).
-    pub fn boost_target_index(self) -> usize {
-        match self {
-            Self::HighPerformance => 0,
-            Self::Balanced => 1,
-            Self::LowPower | Self::SuperEndurance => 2,
-        }
-    }
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Balanced => "balanced",
@@ -198,7 +186,7 @@ impl PowerMode {
     }
 }
 
-/// Canonical Xiaomi `sconfig` scenario IDs used across POCO F7 (`onyx`) ODM profiles.
+/// mi_thermald `sconfig` scenario id (selects `thermal-*.conf` through the region map).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SconfigId(pub i32);
 
@@ -351,7 +339,7 @@ pub struct ThermalProfile {
     pub sic_rules: Vec<SicRule>,
 }
 
-/// Cooling device descriptor from `thermald-devices.conf` + built-in POCO F7 nodes.
+/// Cooling device descriptor from `thermald-devices.conf`.
 #[derive(Debug, Clone)]
 pub struct CoolingDeviceSpec {
     pub name: String,
@@ -361,19 +349,4 @@ pub struct CoolingDeviceSpec {
     /// `true` (`select_higher: 1`): pick maximum vote (higher = stronger throttling state).
     /// `false` (`select_higher: 0`): pick minimum vote (lower = stricter frequency/current cap).
     pub select_higher: bool,
-}
-
-/// Temperature-gated boost entry from `/odm/etc/thermalbreakboostconfig.xml` (`PerfBreak`).
-#[derive(Debug, Clone)]
-pub struct PerfBreakTier {
-    pub trig_temp_mc: i32,
-    /// `[Target0 (HighPerf), Target1 (Balanced), Target2 (LowPower)]` action spec strings.
-    pub targets: [String; 3],
-}
-
-#[derive(Debug, Clone)]
-pub struct PerfBreakConfig {
-    pub hint: i32,
-    pub scene: i32,
-    pub tiers: Vec<PerfBreakTier>,
 }

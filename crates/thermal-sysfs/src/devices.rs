@@ -87,7 +87,7 @@ pub struct DeviceManager {
 }
 
 impl DeviceManager {
-    pub fn discover(specs: &[CoolingDeviceSpec], sensors: &SensorManager, virtual_sensors: &[String]) -> Self {
+    pub fn discover(specs: &[CoolingDeviceSpec], sensors: &SensorManager) -> Self {
         let kernel_cdevs = scan_kernel_cdevs();
         let mut devs = BTreeMap::new();
 
@@ -131,10 +131,6 @@ impl DeviceManager {
             }
         }
 
-        // device_init_v2: one polling-period device per virtual sensor (default 1000 ms).
-        for v in virtual_sensors {
-            devs.insert(v.clone(), Device::new(v, Actuator::Memory, 1000, true));
-        }
         // Synthetic `boost_limit` (`select_higher = 1`, default 0).
         devs.insert("boost_limit".into(), Device::new("boost_limit", Actuator::Memory, 0, true));
 
@@ -149,6 +145,14 @@ impl DeviceManager {
 
     pub fn device(&self, name: &str) -> Option<&Device> {
         self.devs.get(name)
+    }
+
+    /// `device_init_v2`: each virtual sensor owns a polling-period device (default 1000 ms,
+    /// `select_higher`) that `monitor` rules such as `[MONITOR-SENSOR0]` vote on.
+    pub fn ensure_polling_device(&mut self, sensor: &str) {
+        self.devs
+            .entry(sensor.to_string())
+            .or_insert_with(|| Device::new(sensor, Actuator::Memory, 1000, true));
     }
 
     pub fn has_device(&self, name: &str) -> bool {

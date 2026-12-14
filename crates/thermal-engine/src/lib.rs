@@ -1,10 +1,14 @@
-//! `thermal-engine`: Multi-rate `timerfd` + `epoll` + `inotify` + `AF_NETLINK`
-//! thermal runtime coordinator for POCO F7 (`onyx`, SM8735) on ColorOS 17.
+//! `thermal-engine`: the mi_thermald control loop. One `epoll` loop multiplexes a one-shot
+//! `timerfd` (re-armed to the earliest rule/sensor deadline), `inotify` on
+//! `thermal_message/{sconfig,boost,dynamic_tj,special_cpu_limit}` and the kernel thermal uevent
+//! socket; rules are evaluated by the `algo_*` modules and arbitrated by `DeviceManager`.
 
-pub mod algos;
+pub mod algo_monitor;
+pub mod algo_sic;
+pub mod algo_ss;
+pub mod boost;
 pub mod scene;
 
-use std::collections::HashMap;
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,79 +17,75 @@ use std::time::{Duration, Instant};
 
 use thermal_config::ConfigRepository;
 use thermal_ffi::{set_system_property, tlog_info};
-use thermal_sysfs::{
-    drain_thermal_uevent, open_thermal_uevent_netlink_fd, CoolingManager, SensorManager,
-};
+use thermal_sysfs::{DeviceManager, SensorManager};
 use thermal_types::{
-    CoolingDevice, CoolingType, PowerMode, SconfigId, Temperature, TemperatureThreshold,
-    TemperatureType, ThermalProfile,
+    CoolingDevice, CoolingType, SconfigId, Temperature, TemperatureThreshold, TemperatureType,
+    ThermalProfile,
 };
 
-use crate::algos::{
-    BoostController, ChronoState, MonitorState, PidState, SicState, StepWiseState,
-};
+use crate::algo_monitor::MonitorState;
+use crate::algo_sic::SicState;
+use crate::algo_ss::SsState;
+use crate::boost::BoostController;
 use crate::scene::ColorOsSceneManager;
 
 pub type HalEventCallback = Box<dyn Fn(&[Temperature], &[CoolingDevice]) + Send + Sync + 'static>;
 
-/// Shared state protected by mutex so Binder AIDL threads (`getTemperatures`,
-/// `getCoolingDevices`, `getTemperatureThresholds`, `forecastSkinTemperature`,
-/// `dumpsys`) and the `epoll`/`timerfd` control loop share one consistent view.
+const SCENE_CHECK_MS: u64 = 2000;
+const MIN_WAKE_MS: u64 = 50;
+const MAX_WAKE_MS: u64 = 2000;
+const DEFAULT_SENSOR_POLL_MS: u64 = 1000;
+
+/// Shared state behind one mutex so Binder threads (`getTemperatures`, `getCoolingDevices`,
+/// `dumpsys`) and the control loop see one consistent view.
 pub struct EngineCore {
     pub repo: ConfigRepository,
     pub sensors: SensorManager,
-    pub cooling: CoolingManager,
+    pub devices: DeviceManager,
     pub scene: ColorOsSceneManager,
     pub active_profile_name: String,
 
-    monitor_states: Vec<MonitorState>,
-    ss_states: Vec<StepWiseState>,
-    pid_states: Vec<PidState>,
-    sic_states: Vec<SicState>,
-    /// Persistent chrono rules keyed by rule name across `sconfig` switches.
-    chrono_states: HashMap<String, ChronoState>,
+    monitors: Vec<MonitorState>,
+    ss_rules: Vec<SsState>,
+    sic_rules: Vec<SicState>,
+    virtual_sensors: Vec<String>,
     boost: BoostController,
 
     start_instant: Instant,
-    last_virtual_refresh_ms: u64,
+    next_virtual_refresh_ms: u64,
     last_scene_check_ms: u64,
     tick_count: u64,
 }
 
 impl EngineCore {
     pub fn initialize() -> Self {
-        let start_instant = Instant::now();
         let repo = ConfigRepository::load_from_device();
-        let mut sensors = SensorManager::discover();
-        let mut cooling = CoolingManager::discover(&repo.cooling_specs, &sensors);
-
-        // Immediately clear any stale throttling left over from previous daemons
-        cooling.restore_all_defaults();
+        let sensors = SensorManager::discover();
+        let mut devices = DeviceManager::discover(&repo.cooling_specs, &sensors);
+        // Clear throttling left behind by a previous daemon before taking over.
+        devices.restore_all_defaults();
 
         let mut scene = ColorOsSceneManager::new();
-        let (init_sc, init_pm) = scene
-            .refresh(true)
-            .unwrap_or((SconfigId::NORMAL, PowerMode::Balanced));
+        let (init_sc, _) = scene.refresh(true).unwrap_or((SconfigId::NORMAL, scene.power_mode));
+        devices.set_screen_on(scene.screen_on);
 
         let mut core = Self {
             repo,
             sensors,
-            cooling,
+            devices,
             scene,
             active_profile_name: String::new(),
-            monitor_states: Vec::new(),
-            ss_states: Vec::new(),
-            pid_states: Vec::new(),
-            sic_states: Vec::new(),
-            chrono_states: HashMap::new(),
+            monitors: Vec::new(),
+            ss_rules: Vec::new(),
+            sic_rules: Vec::new(),
+            virtual_sensors: Vec::new(),
             boost: BoostController::default(),
-            start_instant,
-            last_virtual_refresh_ms: 0,
+            start_instant: Instant::now(),
+            next_virtual_refresh_ms: 0,
             last_scene_check_ms: 0,
             tick_count: 0,
         };
-
-        core.apply_sconfig_switch(init_sc, init_pm, 0);
+        core.apply_sconfig_switch(init_sc, 0);
         let _ = set_system_property("vendor.thermal-engine.completed", "1");
         core
     }
@@ -95,181 +95,155 @@ impl EngineCore {
         self.start_instant.elapsed().as_millis() as u64
     }
 
-    /// Hot-switches to a new `(SconfigId, PowerMode)` profile, releasing non-persistent
-    /// votes, retaining active `ChronoState` countdowns, and fast-forwarding `SS` rules.
-    pub fn apply_sconfig_switch(&mut self, sc: SconfigId, pm: PowerMode, now_ms: u64) {
-        let prof: ThermalProfile = self.repo.load_profile_for_sconfig(sc.0, pm);
-        tlog_info!(
-            "Switching thermal profile -> sconfig={} ({}) mode={} file={} [mon={} ss={} pid={} sic={} chrono={}]",
-            sc.0,
-            sc.label(),
-            pm.as_str(),
-            prof.source_name,
-            prof.monitor_rules.len(),
-            prof.ss_rules.len(),
-            prof.pid_rules.len(),
-            prof.sic_rules.len(),
-            prof.chrono_rules.len(),
-        );
+    /// `thermal_config_switch`: load the profile mapped to `sc`, keep only rules whose sensor and
+    /// devices exist (`filter_invalid_tci`), drop every vote of the old profile and evaluate the
+    /// new one immediately with `ss` fast-forward (`config_switching`).
+    pub fn apply_sconfig_switch(&mut self, sc: SconfigId, now_ms: u64) {
+        let Some(prof) = self.repo.load_profile_for_sconfig(sc.0) else {
+            tlog_info!("sconfig {} ({}): no usable profile, keeping the current one", sc.0, sc.label());
+            return;
+        };
+        self.sensors.configure_profile_sensors(&prof.simulated_sensors, &prof.virtual_sensors);
+        self.virtual_sensors = prof.virtual_sensors.iter().map(|v| v.name.clone()).collect();
+        for v in &self.virtual_sensors {
+            self.devices.ensure_polling_device(v);
+        }
+        self.devices.clear_all_votes();
 
-        self.active_profile_name = prof.source_name.clone();
-        self.sensors
-            .configure_profile_sensors(&prof.simulated_sensors, &prof.virtual_sensors);
-        self.cooling.clear_non_persistent_votes();
-
-        self.monitor_states = prof
-            .monitor_rules
+        let ThermalProfile { source_name, monitor_rules, ss_rules, sic_rules, .. } = prof;
+        let (sensors, devices) = (&self.sensors, &self.devices);
+        let usable = |sensor: &str, devs: &[String]| {
+            sensors.has_sensor(sensor) && devs.iter().all(|d| devices.has_device(d))
+        };
+        let (m0, s0, c0) = (monitor_rules.len(), ss_rules.len(), sic_rules.len());
+        self.monitors = monitor_rules
             .into_iter()
+            .filter(|r| usable(&r.sensor, &r.devices))
             .map(|r| MonitorState::new(r, now_ms))
             .collect();
-        self.ss_states = prof
-            .ss_rules
+        self.ss_rules = ss_rules
             .into_iter()
-            .map(|r| StepWiseState::new(r, now_ms))
+            .filter(|r| usable(&r.sensor, &r.devices))
+            .map(|r| SsState::new(r, now_ms))
             .collect();
-        self.pid_states = prof
-            .pid_rules
+        let (chg, scr) = (self.scene.charger_temp_mc, self.scene.screen_on);
+        self.sic_rules = sic_rules
             .into_iter()
-            .map(|r| PidState::new(r, now_ms))
-            .collect();
-        self.sic_states = prof
-            .sic_rules
-            .into_iter()
-            .map(|r| {
-                SicState::new(
-                    r,
-                    self.scene.charger_temp_mc,
-                    self.scene.screen_on,
-                    now_ms,
-                )
-            })
+            .filter(|r| usable(&r.sensor, &r.devices))
+            .map(|r| SicState::new(r, chg, scr, now_ms))
             .collect();
 
-        // Merge persistent chrono rules (`try_move_to_chrono_list` semantics)
-        for cr in prof.chrono_rules {
-            let replace = match self.chrono_states.get(&cr.name) {
-                Some(existing) => !existing.is_active(),
-                None => true,
-            };
-            if replace {
-                self.chrono_states
-                    .insert(cr.name.clone(), ChronoState::new(cr, now_ms));
-            }
-        }
-
-        // Immediate initial evaluation with SS fast-forward enabled
-        self.evaluate_due_algorithms(now_ms, true);
+        tlog_info!(
+            "profile {} for sconfig {} ({}): monitor {}/{} ss {}/{} sic {}/{} (active/parsed)",
+            source_name, sc.0, sc.label(),
+            self.monitors.len(), m0, self.ss_rules.len(), s0, self.sic_rules.len(), c0
+        );
+        self.active_profile_name = source_name;
+        self.next_virtual_refresh_ms = now_ms;
+        self.evaluate_due(now_ms, true);
     }
 
     pub fn handle_boost_event(&mut self) {
         let now_ms = self.now_ms();
         if let Ok(msg) = fs::read_to_string("/sys/class/thermal/thermal_message/boost") {
-            let skin_mc = self.sensors.read_sensor_mc("VIRTUAL-SENSOR0");
-            self.boost.handle_boost_message(
-                &msg,
-                now_ms,
-                skin_mc,
-                self.scene.power_mode,
-                &self.repo.perf_break_configs,
-                &mut self.cooling,
-            );
+            self.boost.handle_message(&msg, now_ms, &mut self.devices);
         }
     }
 
     pub fn handle_dynamic_ttj_event(&mut self) {
         if let Ok(s) = fs::read_to_string("/sys/class/thermal/thermal_message/dynamic_tj") {
             if let Ok(v) = s.trim().parse::<i32>() {
-                self.cooling.apply_dynamic_ttj(v);
+                self.devices.apply_dynamic_ttj(v);
             }
         }
     }
 
-    /// Runs one scheduler cycle: refreshes virtual sensors according to their dynamic
-    /// `[MONITOR-SENSOR0]` polling interval, checks ColorOS scene/power-mode changes,
-    /// ticks all due algorithms, and returns any changed AIDL temperatures/cdevs.
+    /// `update_special_cpu_limit`: feeds the written value to every `*SPECIAL-CPU-LIMIT*` monitor rule.
+    pub fn handle_special_cpu_limit_event(&mut self) {
+        let Ok(s) = fs::read_to_string("/sys/class/thermal/thermal_message/special_cpu_limit") else { return };
+        let Ok(v) = s.trim().parse::<i32>() else { return };
+        for m in self.monitors.iter_mut().filter(|m| m.rule.name.contains("SPECIAL-CPU-LIMIT")) {
+            m.evaluate(v, &mut self.devices);
+        }
+    }
+
+    /// One scheduler pass: virtual-sensor refresh, scene check, boost expiry, due rules.
+    /// Returns the AIDL temperatures / cooling devices that changed since the last pass.
     pub fn step_cycle(&mut self, force_scene_check: bool) -> (Vec<Temperature>, Vec<CoolingDevice>) {
         let now_ms = self.now_ms();
         self.tick_count += 1;
 
-        // 1. Dynamic virtual/simulated sensor timer check (`[MONITOR-SENSOR0]` scales 1s..10s)
-        let virt_poll_ms = self
-            .sensors
-            .effective_sensor_polling_ms("VIRTUAL-SENSOR0")
-            .min(2000) as u64;
-        if now_ms.saturating_sub(self.last_virtual_refresh_ms) >= virt_poll_ms {
+        if now_ms >= self.next_virtual_refresh_ms {
             self.sensors.refresh_virtual_and_simulated();
-            self.last_virtual_refresh_ms = now_ms;
+            self.next_virtual_refresh_ms = now_ms + self.sensor_poll_ms();
         }
 
-        // 2. ColorOS scene & power-mode reconciliation every 2000ms (or immediately on inotify)
-        if force_scene_check || now_ms.saturating_sub(self.last_scene_check_ms) >= 2000 {
-            let prev_chg_temp = self.scene.charger_temp_mc;
-            let prev_screen = self.scene.screen_on;
-            if let Some((new_sc, new_pm)) = self.scene.refresh(false) {
-                self.apply_sconfig_switch(new_sc, new_pm, now_ms);
-            } else if self.scene.charger_temp_mc != prev_chg_temp
-                || self.scene.screen_on != prev_screen
-            {
-                for sic in &mut self.sic_states {
-                    sic.recompute_headroom_bounds(
-                        self.scene.charger_temp_mc,
-                        self.scene.screen_on,
-                    );
+        if force_scene_check || now_ms.saturating_sub(self.last_scene_check_ms) >= SCENE_CHECK_MS {
+            let (prev_chg, prev_screen) = (self.scene.charger_temp_mc, self.scene.screen_on);
+            if let Some((sc, _)) = self.scene.refresh(false) {
+                self.devices.set_screen_on(self.scene.screen_on);
+                self.apply_sconfig_switch(sc, now_ms);
+            } else if self.scene.charger_temp_mc != prev_chg || self.scene.screen_on != prev_screen {
+                self.devices.set_screen_on(self.scene.screen_on);
+                for sic in &mut self.sic_rules {
+                    sic.recompute_headroom_bounds(self.scene.charger_temp_mc, self.scene.screen_on);
                 }
             }
             self.last_scene_check_ms = now_ms;
         }
 
-        // 3. Boost expiration check + due algorithm ticks
-        self.boost.check_expired(now_ms, &mut self.cooling);
-        self.evaluate_due_algorithms(now_ms, false);
+        self.boost.check_expired(now_ms, &mut self.devices);
+        self.evaluate_due(now_ms, false);
 
-        // 4. Check AIDL severity / cooling device transitions for framework callbacks
         let (_, changed_temps) = self.sensors.read_aidl_temperatures(None);
-        let (_, changed_cdevs) = self.cooling.read_aidl_cooling_devices(None);
+        let (_, changed_cdevs) = self.devices.read_aidl_cooling_devices(None);
         (changed_temps, changed_cdevs)
     }
 
-    fn evaluate_due_algorithms(&mut self, now_ms: u64, fast_forward: bool) {
+    /// Shortest polling period among the virtual sensors (each is a device, see
+    /// `DeviceManager::ensure_polling_device`).
+    fn sensor_poll_ms(&self) -> u64 {
+        self.virtual_sensors
+            .iter()
+            .map(|v| self.devices.current_target_for(v).max(MIN_WAKE_MS as i64) as u64)
+            .min()
+            .unwrap_or(DEFAULT_SENSOR_POLL_MS)
+    }
+
+    /// Milliseconds until the earliest deadline, for re-arming the one-shot timerfd.
+    pub fn next_wake_ms(&self) -> u64 {
+        let now = self.now_ms();
+        let due = self
+            .monitors.iter().map(|m| m.next_due_ms)
+            .chain(self.ss_rules.iter().map(|s| s.next_due_ms))
+            .chain(self.sic_rules.iter().map(|s| s.next_due_ms))
+            .chain([self.next_virtual_refresh_ms, self.last_scene_check_ms + SCENE_CHECK_MS])
+            .min()
+            .unwrap_or(now + MAX_WAKE_MS);
+        due.saturating_sub(now).clamp(MIN_WAKE_MS, MAX_WAKE_MS)
+    }
+
+    fn evaluate_due(&mut self, now_ms: u64, switching: bool) {
         let nolimit = self.scene.cpu_nolimit_temp_mc;
         let usb_on = self.scene.usb_online;
-
-        for mon in &mut self.monitor_states {
-            if fast_forward || now_ms >= mon.next_due_ms {
-                mon.tick(now_ms, &mut self.sensors, &mut self.cooling);
+        for m in &mut self.monitors {
+            if switching || now_ms >= m.next_due_ms {
+                m.tick(now_ms, &mut self.sensors, &mut self.devices);
             }
         }
-        for ss in &mut self.ss_states {
-            if fast_forward || now_ms >= ss.next_due_ms {
-                ss.tick(
-                    now_ms,
-                    fast_forward,
-                    nolimit,
-                    &mut self.sensors,
-                    &mut self.cooling,
-                );
+        for s in &mut self.ss_rules {
+            if switching || now_ms >= s.next_due_ms {
+                s.tick(now_ms, switching, nolimit, &mut self.sensors, &mut self.devices);
             }
         }
-        for pid in &mut self.pid_states {
-            if fast_forward || now_ms >= pid.next_due_ms {
-                pid.tick(now_ms, &mut self.sensors, &mut self.cooling);
-            }
-        }
-        for sic in &mut self.sic_states {
-            if fast_forward || now_ms >= sic.next_due_ms {
-                sic.tick(now_ms, usb_on, &mut self.sensors, &mut self.cooling);
-            }
-        }
-        for chrono in self.chrono_states.values_mut() {
-            if fast_forward || now_ms >= chrono.next_due_ms {
-                chrono.tick(now_ms, &mut self.sensors, &mut self.cooling);
+        for c in &mut self.sic_rules {
+            if switching || now_ms >= c.next_due_ms {
+                c.tick(now_ms, usb_on, &mut self.sensors, &mut self.devices);
             }
         }
     }
 
-    /* ========================================================================
-     * AIDL Query Helpers & Rich Diagnostic Dump (`dumpsys` / `--dump-status`)
-     * ======================================================================== */
+    /* ---- AIDL query helpers and `dumpsys` ---- */
 
     pub fn query_temperatures(&mut self, filter: Option<TemperatureType>) -> Vec<Temperature> {
         self.sensors.read_aidl_temperatures(filter).0
@@ -280,7 +254,7 @@ impl EngineCore {
     }
 
     pub fn query_cooling_devices(&mut self, filter: Option<CoolingType>) -> Vec<CoolingDevice> {
-        self.cooling.read_aidl_cooling_devices(filter).0
+        self.devices.read_aidl_cooling_devices(filter).0
     }
 
     pub fn forecast_skin(&mut self, seconds: i32) -> f32 {
@@ -289,45 +263,37 @@ impl EngineCore {
 
     pub fn format_diagnostic_dump(&mut self) -> String {
         let skin_mc = self.sensors.read_sensor_mc("VIRTUAL-SENSOR0");
-        let bat_soc = self.sensors.read_sensor_mc("BAT_SOC");
-        let virt_poll = self.sensors.effective_sensor_polling_ms("VIRTUAL-SENSOR0");
-
         let mut out = String::with_capacity(4096);
-        out.push_str("=== POCO F7 (onyx / SM8735) ColorOS 17 Thermal HAL & Engine ===\n");
+        out.push_str("=== thermal-service (mi_thermald engine, ColorOS 17) ===\n");
         out.push_str(&format!(
             "Uptime: {:.1}s | Ticks: {} | Zones: {} | Cdevs: {}\n",
             self.now_ms() as f64 / 1000.0,
             self.tick_count,
             self.sensors.zone_count(),
-            self.cooling.cdev_count()
+            self.devices.cdev_count()
         ));
         out.push_str(&format!(
-            "ColorOS PowerMode: {} | Active sconfig: {} ({}) | Profile: {}\n",
+            "PowerMode: {} | sconfig: {} ({}) | Profile: {}\n",
             self.scene.power_mode.as_str(),
             self.scene.active_sconfig.0,
             self.scene.active_sconfig.label(),
             self.active_profile_name
         ));
         out.push_str(&format!(
-            "Foreground App: '{}' | ScreenOn: {} | UsbOnline: {}\n",
-            self.scene.foreground_pkg, self.scene.screen_on, self.scene.usb_online
+            "Foreground: '{}' | ScreenOn: {} | UsbOnline: {} | cpu_nolimit_temp: {}\n",
+            self.scene.foreground_pkg, self.scene.screen_on, self.scene.usb_online,
+            self.scene.cpu_nolimit_temp_mc
         ));
         out.push_str(&format!(
-            "VIRTUAL-SENSOR0 (skin): {:.3} °C (dynamic timer={} ms) | BAT_SOC: {}%\n",
+            "VIRTUAL-SENSOR0: {:.3} C (poll {} ms)\n",
             skin_mc as f32 / 1000.0,
-            virt_poll,
-            bat_soc
+            self.devices.current_target_for("VIRTUAL-SENSOR0")
         ));
         out.push_str(&format!(
-            "Active Rules: monitor={} ss={} pid={} sic={} chrono={}\n",
-            self.monitor_states.len(),
-            self.ss_states.len(),
-            self.pid_states.len(),
-            self.sic_states.len(),
-            self.chrono_states.len()
+            "Rules: monitor={} ss={} sic={}\nDevices off default:\n",
+            self.monitors.len(), self.ss_rules.len(), self.sic_rules.len()
         ));
-        out.push_str("Cooling Targets:\n");
-        for line in self.cooling.summary_lines() {
+        for line in self.devices.summary_lines() {
             out.push_str(&line);
             out.push('\n');
         }
@@ -371,7 +337,7 @@ impl ThermalEngineRuntime {
             }
         }
         if let Ok(mut c) = self.core.lock() {
-            c.cooling.restore_all_defaults();
+            c.devices.restore_all_defaults();
         }
     }
 }
@@ -385,6 +351,7 @@ fn run_event_loop(
     use std::ffi::{c_void, CString};
     use std::mem::size_of;
     use thermal_ffi::linux::*;
+    use thermal_sysfs::{drain_thermal_uevent, open_thermal_uevent_netlink_fd};
 
     const TAG_TIMER: u64 = 1;
     const TAG_INOTIFY: u64 = 2;
@@ -402,18 +369,15 @@ fn run_event_loop(
             return;
         }
 
-        // Arm periodic 1000ms base timerfd tick
-        let its = itimerspec {
-            it_interval: timespec {
-                tv_sec: 1,
-                tv_nsec: 0,
-            },
-            it_value: timespec {
-                tv_sec: 1,
-                tv_nsec: 0,
-            },
+        // One-shot timer, re-armed after every pass to the earliest rule/sensor deadline.
+        let arm = |ms: u64| {
+            let its = itimerspec {
+                it_interval: timespec { tv_sec: 0, tv_nsec: 0 },
+                it_value: timespec { tv_sec: (ms / 1000) as i64, tv_nsec: ((ms % 1000) * 1_000_000) as i64 },
+            };
+            timerfd_settime(tfd, 0, &its, std::ptr::null_mut());
         };
-        timerfd_settime(tfd, 0, &its, std::ptr::null_mut());
+        arm(MIN_WAKE_MS);
 
         let mut ev_t = epoll_event {
             events: EPOLLIN,
@@ -421,11 +385,12 @@ fn run_event_loop(
         };
         epoll_ctl(epfd, EPOLL_CTL_ADD, tfd, &mut ev_t);
 
-        // Watch /sys/class/thermal/thermal_message/{sconfig,boost,dynamic_tj} via inotify
+        // Watch /sys/class/thermal/thermal_message/{sconfig,boost,dynamic_tj,special_cpu_limit} via inotify
         let ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
         let mut wd_sconfig = -1;
         let mut wd_boost = -1;
         let mut wd_ttj = -1;
+        let mut wd_special = -1;
         if ifd >= 0 {
             let add_w = |p: &str| -> i32 {
                 CString::new(p)
@@ -436,6 +401,7 @@ fn run_event_loop(
             wd_sconfig = add_w("/sys/class/thermal/thermal_message/sconfig");
             wd_boost = add_w("/sys/class/thermal/thermal_message/boost");
             wd_ttj = add_w("/sys/class/thermal/thermal_message/dynamic_tj");
+            wd_special = add_w("/sys/class/thermal/thermal_message/special_cpu_limit");
 
             let mut ev_i = epoll_event {
                 events: EPOLLIN,
@@ -460,7 +426,7 @@ fn run_event_loop(
         }; 8];
 
         while running.load(Ordering::Relaxed) {
-            let nfds = epoll_wait(epfd, events.as_mut_ptr(), events.len() as i32, 1000);
+            let nfds = epoll_wait(epfd, events.as_mut_ptr(), events.len() as i32, MAX_WAKE_MS as i32);
             if nfds <= 0 {
                 continue;
             }
@@ -497,6 +463,10 @@ fn run_event_loop(
                                     if let Ok(mut c) = core.lock() {
                                         c.handle_dynamic_ttj_event();
                                     }
+                                } else if iev.wd == wd_special {
+                                    if let Ok(mut c) = core.lock() {
+                                        c.handle_special_cpu_limit_event();
+                                    }
                                 }
                                 off += size_of::<inotify_event>() + (iev.len as usize);
                             }
@@ -515,6 +485,9 @@ fn run_event_loop(
 
             if do_step {
                 dispatch_step(&core, force_scene, &callback);
+            }
+            if let Ok(c) = core.lock() {
+                arm(c.next_wake_ms());
             }
         }
 

@@ -5,14 +5,13 @@
 pub mod crypto;
 pub mod devices_conf;
 pub mod map;
-pub mod perf_break;
 pub mod profile;
 
 use std::collections::HashMap;
 use std::fs;
 
 use thermal_ffi::{get_system_property, tlog_info, tlog_warn};
-use thermal_types::{CoolingDeviceSpec, PerfBreakConfig, ThermalProfile};
+use thermal_types::{CoolingDeviceSpec, ThermalProfile};
 
 use crate::crypto::decode_thermal_config_bytes;
 
@@ -24,7 +23,6 @@ const BACKUP_CONFIG: &str = "thermal-backup.conf";
 pub struct ConfigRepository {
     pub sconfig_map: HashMap<i32, String>,
     pub cooling_specs: Vec<CoolingDeviceSpec>,
-    pub perf_break_configs: Vec<PerfBreakConfig>,
 }
 
 fn read_decoded(path: &str) -> Option<String> {
@@ -37,9 +35,6 @@ impl ConfigRepository {
             sconfig_map: load_sconfig_map(),
             cooling_specs: read_decoded("/vendor/etc/thermald-devices.conf")
                 .map(|t| devices_conf::parse_devices_conf(&t))
-                .unwrap_or_default(),
-            perf_break_configs: fs::read_to_string("/odm/etc/thermalbreakboostconfig.xml")
-                .map(|x| perf_break::parse_perf_break_xml(&x))
                 .unwrap_or_default(),
         }
     }
