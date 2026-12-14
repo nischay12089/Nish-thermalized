@@ -1,0 +1,17 @@
+[package]
+name = "thermal-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "android.hardware.thermal-service.qti"
+path = "src/main.rs"
+
+[dependencies]
+thermal-ffi = { path = "../../crates/thermal-ffi" }
+thermal-types = { path = "../../crates/thermal-types" }
+thermal-config = { path = "../../crates/thermal-config" }
+thermal-sysfs = { path = "../../crates/thermal-sysfs" }
+thermal-engine = { path = "../../crates/thermal-engine" }
+thermal-aidl = { path = "../../crates/thermal-aidl" }
