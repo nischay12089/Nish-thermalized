@@ -21,5 +21,5 @@
 ; already lets mi_thermald (an mlstrustedsubject) search system_data_file (/data/user_de/0) and read
 ; privapp_data_file, but not search /data/user_de itself.
 (allow mi_thermald system_userdir_file_202404 (dir (search)))
-; ...and watch its files/ folder (inotify), so a profile change applies at once instead of on the 2 s poll.
-(allow mi_thermald privapp_data_file_202404 (dir (watch)))
+; ...and watch its files/ folder (inotify needs read + watch), so a profile change applies at once instead of on the 2 s poll.
+(allow mi_thermald privapp_data_file_202404 (dir (read watch)))
