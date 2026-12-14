@@ -35,6 +35,71 @@ and sensor mapping is read at start-up from the device's own `thermal-*.conf` fi
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the crate layout, data flow and the mapping to mi_thermald's sources.
 
+## Thermal profiles (sconfig)
+
+`sconfig` is the scenario id the engine writes to `/sys/class/thermal/thermal_message/sconfig`. It is resolved through
+the region map (`thermal-map-india.conf` on the tested device) to one profile file. The table lists every id whose
+profile ships on the device; the other ids in the map name regional, unfold or demo files that are not installed and
+fall back to the global-mode profile.
+
+How to read it: *CPU0 first cap* is the skin temperature where `cpu0` first drops below its default and the
+frequency it drops to; *CPU7 floor* is the lowest frequency `ss` will force on the prime core; *battery max level*
+is the highest `battery` charge-throttle level the `monitor` rule can vote; *charge current* is the `sic` limit from
+the coolest to the hottest tier. All temperatures are the weighted virtual skin sensor (`VIRTUAL-SENSOR0`).
+
+| sconfig | scenario | CPU0 first cap | CPU7 floor | battery max level | charge current |
+|---:|---|---|---|---|---|
+| 0 | normal | 30 °C → 1785 MHz | 787 MHz | 1514 | 15600→600 mA |
+| 1 | huanji | 25 °C → 1190 MHz | 787 MHz | 1515 | - |
+| 5 | phone | 45 °C → 1516 MHz | 633 MHz | 1515 | 10000→500 mA |
+| 6 | nolimits | - | 480 MHz | - | 15600→600 mA |
+| 7 | class0 | 40 °C → 1785 MHz | 787 MHz | 1414 | 15600→600 mA |
+| 9 | arvr | 45 °C → 1516 MHz | 633 MHz | 1414 | 15600→600 mA |
+| 10 | navigation | 39 °C → 1516 MHz | 633 MHz | 1515 | - |
+| 11 | video | 30 °C → 1785 MHz | 633 MHz | 1414 | 15600→600 mA |
+| 14 | videochat | 30 °C → 1785 MHz | 633 MHz | 1414 | 10000→500 mA |
+| 15 | camera | 40 °C → 1401 MHz | 787 MHz | 1515 | - |
+| 16 | 4k | 40 °C → 1286 MHz | 787 MHz | 1515 | - |
+| 17 | 4k | 40 °C → 1286 MHz | 787 MHz | 1515 | - |
+| 18 | tgame | 45 °C → 1516 MHz | 633 MHz | 1515 | 15600→600 mA |
+| 19 | mgame | 43 °C → 1516 MHz | 787 MHz | 1515 | 15600→500 mA |
+| 20 | yuanshen | 45 °C → 1516 MHz | 633 MHz | 1514 | 15600→600 mA |
+| 25 | xingtie | 45 °C → 1516 MHz | 633 MHz | 1514 | 15600→600 mA |
+| 26 | highfps | 40 °C → 1516 MHz | 480 MHz | 1515 | - |
+| 27 | charge | 40 °C → 1785 MHz | 787 MHz | 1514 | 15600→600 mA |
+| 50 | per-normal | 30 °C → 1785 MHz | 633 MHz | 1514 | 15600→600 mA |
+| 57 | per-class0 | 45 °C → 1516 MHz | 633 MHz | 1414 | 15600→600 mA |
+| 61 | per-video | 30 °C → 1785 MHz | 633 MHz | 1414 | 15600→600 mA |
+| 76 | highfps | 40 °C → 1516 MHz | 480 MHz | 1515 | - |
+| 500 | hp-normal | 30 °C → 1785 MHz | 480 MHz | 1500 | 15600→600 mA |
+| 501 | hp-mgame | 43 °C → 1401 MHz | 480 MHz | 1514 | 15600→600 mA |
+| 700 | cgame | 15 °C → 1401 MHz | 787 MHz | 1514 | 15600→600 mA |
+| 701 | cclassvideo | 45 °C → 1516 MHz | 633 MHz | 1414 | 15600→600 mA |
+| 703 | recharge | 15 °C → 1401 MHz | 787 MHz | 1514 | 15600→600 mA |
+| 900 | demo-normal | 40 °C → 1785 MHz | 787 MHz | 1515 | - |
+| 901 | demo-huanji | 25 °C → 1190 MHz | 787 MHz | 1515 | - |
+| 905 | demo-phone | 45 °C → 1516 MHz | 633 MHz | 1515 | - |
+| 906 | demo-nolimits | - | 480 MHz | 1515 | - |
+| 907 | demo-class0 | 40 °C → 1785 MHz | 787 MHz | 1515 | - |
+| 909 | demo-arvr | 45 °C → 1516 MHz | 633 MHz | 1515 | - |
+| 910 | demo-navigation | 39 °C → 1516 MHz | 633 MHz | 1515 | - |
+| 911 | demo-video | 40 °C → 1785 MHz | 633 MHz | 1515 | - |
+| 914 | demo-videochat | 40 °C → 1785 MHz | 633 MHz | 1515 | - |
+| 915 | demo-camera | 40 °C → 1401 MHz | 787 MHz | 1515 | - |
+| 916 | demo-4k | 40 °C → 1286 MHz | 787 MHz | 1515 | - |
+| 918 | demo-tgame | 45 °C → 1516 MHz | 633 MHz | 1515 | - |
+| 919 | demo-mgame | 43 °C → 1516 MHz | 787 MHz | 1515 | - |
+| 926 | demo-highfps | 40 °C → 1516 MHz | 480 MHz | 1515 | - |
+| 950 | demo-per-normal | 45 °C → 1516 MHz | 633 MHz | 1515 | - |
+| 957 | demo-per-class0 | 45 °C → 1516 MHz | 633 MHz | 1515 | - |
+| 961 | demo-per-video | 45 °C → 1516 MHz | 633 MHz | 1515 | - |
+| 1400 | demo-hp-normal | 40 °C → 1632 MHz | 480 MHz | 1515 | - |
+| 1401 | demo-hp-mgame | 43 °C → 1401 MHz | 480 MHz | 1515 | - |
+
+Every rule of every profile (sensor, device, trigger range, targets, polling) is in
+[docs/SCONFIGS.md](docs/SCONFIGS.md), generated from the decrypted configs. Hysteresis (`clr`) and the
+intermediate tiers stay in the config files.
+
 ## Layout
 
 ```
