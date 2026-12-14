@@ -93,29 +93,38 @@ impl ConfigRepository {
     }
 }
 
-/// Region map (`ro.boot.hwversion` prefix) -> map file; else odm/vendor default map.
+/// `main.c` map selection: region map (`ro.boot.hwversion`) -> default map; then the
+/// `/data/vendor/thermal/config/<map file>` override wins when present, with the default map as
+/// the fallback if the override yields nothing (`parse_thermal_map(0)` then `(1)`).
 fn load_sconfig_map() -> HashMap<i32, String> {
     let hw = get_system_property("ro.boot.hwversion").unwrap_or_else(|| "unknown".into());
+    let probe = |file: &str| ["/vendor/etc", "/odm/etc"].iter().map(|d| format!("{d}/{file}")).find(|p| fs::metadata(p).is_ok());
     let region_file = ["/odm/etc/thermal-region-map.conf", "/vendor/etc/thermal-region-map.conf"]
         .iter()
-        .find_map(|p| read_decoded(p))
-        .and_then(|t| map::region_map_file(&t, &hw))
-        .and_then(|f| map::existing_map_path(&f));
-    let default = ["/odm/etc/thermal-odm-map.conf", "/vendor/etc/thermal-odm-map.conf", "/vendor/etc/thermal-map.conf"]
-        .iter()
         .find(|p| fs::metadata(p).is_ok())
-        .map(|p| p.to_string());
-    // `/data/.../thermal-map.conf` (cloud map) wins when present, as in mi_thermald.
-    let chosen = ["/data/vendor/thermal/config/thermal-map.conf".to_string()]
-        .into_iter()
-        .chain(region_file)
-        .chain(default)
-        .find(|p| fs::metadata(p).is_ok());
-    let Some(path) = chosen else {
-        tlog_warn!("no thermal map found (hwversion={hw})");
-        return HashMap::new();
+        .and_then(|p| read_decoded(p))
+        .and_then(|t| map::region_map_file(&t, &hw, |f| probe(f).is_some()));
+
+    let (base_path, data_name) = match &region_file {
+        Some(f) => (probe(f), f.clone()),
+        None => (
+            ["/odm/etc/thermal-odm-map.conf", "/vendor/etc/thermal-odm-map.conf", "/vendor/etc/thermal-map.conf"]
+                .iter()
+                .find(|p| fs::metadata(p).is_ok())
+                .map(|p| p.to_string()),
+            map::DEFAULT_MAP.to_string(),
+        ),
     };
-    let m = read_decoded(&path).map(|t| map::parse_thermal_map(&t)).unwrap_or_default();
-    tlog_info!("thermal map {path} (hwversion={hw}): {} entries", m.len());
+    let parse = |path: &str| read_decoded(path).map(|t| map::parse_thermal_map(&t)).filter(|m| !m.is_empty());
+    let data_path = map::data_map_path(&data_name);
+    let (path, m) = parse(&data_path)
+        .map(|m| (data_path.clone(), m))
+        .or_else(|| base_path.as_deref().and_then(|p| parse(p).map(|m| (p.to_string(), m))))
+        .unwrap_or_default();
+    if m.is_empty() {
+        tlog_warn!("no thermal map found (hwversion={hw})");
+    } else {
+        tlog_info!("thermal map {path} (hwversion={hw}, region_file={region_file:?}): {} entries", m.len());
+    }
     m
 }

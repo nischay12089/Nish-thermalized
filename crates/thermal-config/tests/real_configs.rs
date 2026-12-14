@@ -39,3 +39,28 @@ fn all_device_configs_parse_without_drops() {
     }
     assert!(files > 20, "only {files} configs checked");
 }
+
+/// The three region maps parse to exactly the items they declare, and every `hwversion` in the
+/// region map selects one of them (default / global / india).
+#[test]
+fn region_maps_resolve_and_parse_completely() {
+    let Some(dir) = env::var_os("THERMAL_CONFIG_DIR").map(PathBuf::from).filter(|d| d.is_dir()) else {
+        return;
+    };
+    for (file, prefix) in [("thermal-map.conf", "thermal-"), ("thermal-map-global.conf", "thermal-gl-"), ("thermal-map-india.conf", "thermal-in-")] {
+        let text = fs::read_to_string(dir.join(file)).unwrap();
+        let declared = text.lines().filter(|l| l.starts_with('[') && l[1..].starts_with(|c: char| c.is_ascii_digit())).count();
+        let map = thermal_config::map::parse_thermal_map(&text);
+        assert_eq!(map.len(), declared, "{file}");
+        let normal = &map[&0];
+        assert!(normal.starts_with(prefix) && normal.ends_with("normal.conf"), "{file}: {normal}");
+    }
+    let region = fs::read_to_string(dir.join("thermal-region-map.conf")).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for line in region.lines() {
+        let (hw, _) = line.split_once(':').unwrap();
+        let f = thermal_config::map::region_map_file(&region, hw, |f| dir.join(f).exists()).unwrap_or_else(|| panic!("{hw} unresolved"));
+        seen.insert(f);
+    }
+    assert_eq!(seen.len(), 2, "region map selects {seen:?}");
+}
