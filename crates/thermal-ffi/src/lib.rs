@@ -264,6 +264,8 @@ pub mod linux {
     pub const IN_CLOEXEC: c_int = 0o2000000;
     pub const IN_MODIFY: u32 = 0x0000_0002;
     pub const IN_CLOSE_WRITE: u32 = 0x0000_0008;
+    pub const IN_MOVED_TO: u32 = 0x0000_0080;
+    pub const IN_IGNORED: u32 = 0x0000_8000;
 
     pub const AF_NETLINK: c_int = 16;
     pub const SOCK_DGRAM: c_int = 2;

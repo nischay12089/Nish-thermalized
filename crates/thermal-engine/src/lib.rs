@@ -418,6 +418,12 @@ fn run_event_loop(
         let mut wd_boost = -1;
         let mut wd_ttj = -1;
         let mut wd_special = -1;
+        // PifManager's scene.json folder. Absent until the app first saves: retried on every pass.
+        // Refused (no SELinux "watch"): given up after one try, the 2 s scene poll still applies it.
+        let app_dir = CString::new(crate::scene::APP_SCENE_DIR).unwrap();
+        let mut wd_app = -1;
+        let mut app_watch_refused = false;
+        let watch_app = || inotify_add_watch(ifd, app_dir.as_ptr(), IN_CLOSE_WRITE | IN_MOVED_TO);
         if ifd >= 0 {
             let add_w = |p: &str| -> i32 {
                 CString::new(p)
@@ -429,6 +435,8 @@ fn run_event_loop(
             wd_boost = add_w("/sys/class/thermal/thermal_message/boost");
             wd_ttj = add_w("/sys/class/thermal/thermal_message/dynamic_tj");
             wd_special = add_w("/sys/class/thermal/thermal_message/special_cpu_limit");
+
+            wd_app = watch_app();
 
             let mut ev_i = epoll_event {
                 events: EPOLLIN,
@@ -464,6 +472,11 @@ fn run_event_loop(
             for ev in &events[..nfds as usize] {
                 match ev.data.u64_ {
                     TAG_TIMER => {
+                        if ifd >= 0 && wd_app < 0 && !app_watch_refused {
+                            wd_app = watch_app();
+                            app_watch_refused = wd_app < 0
+                                && std::io::Error::last_os_error().raw_os_error() != Some(2); // ENOENT
+                        }
                         let mut expirations: u64 = 0;
                         let _ = read(
                             tfd,
@@ -489,6 +502,13 @@ fn run_event_loop(
                                 } else if iev.wd == wd_ttj {
                                     if let Ok(mut c) = core.lock() {
                                         c.handle_dynamic_ttj_event();
+                                    }
+                                } else if iev.wd == wd_app {
+                                    if iev.mask & IN_IGNORED != 0 {
+                                        wd_app = -1; // folder deleted (app data cleared): re-watch later
+                                    } else {
+                                        force_scene = true;
+                                        do_step = true;
                                     }
                                 } else if iev.wd == wd_special {
                                     if let Ok(mut c) = core.lock() {

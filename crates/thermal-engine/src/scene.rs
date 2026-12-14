@@ -352,6 +352,8 @@ const SCENE_JSON_PATH: &str = "/vendor/etc/scene.json";
 /// Written by PifManager's Thermal tab (device-protected storage). mi_thermald may read `privapp_data_file`
 /// and is an mlstrustedsubject, so no extra policy is needed for this path.
 const APP_SCENE_JSON_PATH: &str = "/data/user_de/0/com.android.pifmanager/files/scene.json";
+/// Watched with inotify so a profile tap applies at once (the app writes a temp file and renames it).
+pub(crate) const APP_SCENE_DIR: &str = "/data/user_de/0/com.android.pifmanager/files";
 const SCENE_JSON_MAX_BYTES: usize = 1 << 20;
 const BUILTIN_SCENE_JSON: &str = include_str!("../../../deploy/scene.json");
 
