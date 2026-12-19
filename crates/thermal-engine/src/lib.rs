@@ -63,7 +63,7 @@ pub struct EngineCore {
     skin_mc: i32,
     /// The next virtual refresh re-samples a held glitch: it is not subject to the idle floor.
     glitch_retry: bool,
-    /// The built-in 51-59 degC ladder owns the CPU/GPU caps (profile CPU/GPU rules dropped at load).
+    /// The built-in 45-59 degC ladder owns the CPU/GPU caps (profile CPU/GPU rules dropped at load).
     full_clocks: bool,
     heat: heat::Heat,
     heat_step: Option<usize>,

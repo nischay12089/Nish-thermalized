@@ -20,12 +20,13 @@ and sensor mapping is read at start-up from the device's own `thermal-*.conf` fi
   The region map (`thermal-map.conf`, `thermal-map-global.conf`, `thermal-map-india.conf`) is picked from
   `ro.boot.hwversion` through `thermal-region-map.conf`, exactly like mi_thermald's `parse_thermal_map`.
 - **Scenario switching.** ColorOS state (foreground app, power mode, charger, screen) selects an `sconfig`.
-- **Full clocks with the screen on.** Outside battery saver (and unless PifManager forces a profile) the per-app
-  profile still loads, but its CPU/GPU rules (cpuN caps, cpu-cluster cooling, core pause, gpu) are dropped and a
-  built-in ladder (`heat.rs`) owns them: no cap below 51 degC skin, then a step every 2 degC to the stock floor at
-  59 degC. The profile's charge-current, brightness, modem and other rules stay.
   The `[sconfig:file]` map picks the profile file, with fallback to the global-mode file and then
   `thermal-backup.conf`.
+- **Full clocks with the screen on.** Outside battery saver (and unless PifManager forces a profile) the per-app
+  profile still loads, but its CPU/GPU rules (cpuN caps, cpu-cluster cooling, core pause, gpu) are dropped and a
+  built-in ladder (`heat.rs`) owns them: no cap below 45 degC skin; at 45 and 48 degC only the top frequency steps
+  go (most power and heat for the least speed); from 51 degC a step every 2 degC to the stock floor at 59 degC.
+  The profile's charge-current, brightness, modem and other rules stay.
 - **Rules.**
   - `monitor`: per-tier `trig`/`clr` hysteresis votes a device level.
   - `ss`: steps CPU frequency levels one per tick, gated by `cpu_nolimit_temp`.

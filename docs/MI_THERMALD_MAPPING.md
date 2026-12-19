@@ -110,7 +110,7 @@ night; mA = delta charge_counter (uAh) / hours / 1000.
 - `other_sensor_init` / `board_sensor_*` writers: not ported; no ColorOS component reads those nodes.
 - `virtual_read_temp_v2`: the per-cycle child cache belongs to formula sensors, which no shipped profile has.
 - CPU/GPU caps (deliberate): with the screen on, no battery saver and no forced profile, the per-app profile's
-  CPU/GPU rules are dropped and the built-in 51-59 degC ladder (`heat.rs`) replaces them; mi_thermald applies them.
+  CPU/GPU rules are dropped and the built-in 45-59 degC ladder (`heat.rs`) replaces them; mi_thermald applies them.
 
 ## Per-function table
 
