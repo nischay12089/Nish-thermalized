@@ -242,13 +242,13 @@ impl DeviceManager {
         self.devs.values().filter(|d| d.boost_target >= 0).map(|d| d.name.clone()).collect()
     }
 
-    /// Profile switch (`device_instance_remove_all_list`): drop every rule's target, then
+    /// Profile switch (`device_instance_remove_all_list`): drop every rule's target except `keep`'s, then
     /// re-arbitrate so devices the new profile does not control return to their defaults.
-    pub fn clear_all_votes(&mut self) {
+    pub fn clear_all_votes(&mut self, keep: Option<&str>) {
         let names: Vec<String> = self.devs.keys().cloned().collect();
         for n in names {
             if let Some(d) = self.devs.get_mut(&n) {
-                d.instances.clear();
+                d.instances.retain(|voter, _| Some(voter.as_str()) == keep);
             }
             self.vote(&n, "", None);
         }
@@ -498,6 +498,23 @@ mod tests {
         assert!(m.is_boost_limited());
         m.vote("boost_limit", "x", Some(2));
         assert!(!m.is_boost_limited());
+    }
+
+    #[test]
+    fn idle_vote_only_tightens_and_survives_a_profile_switch() {
+        let mut m = mgr_with(cpu_dev(2_956_800));
+        m.vote("d", "ss", Some(1_478_400));
+        m.vote("d", "idle", Some(2_400_000)); // looser than the profile: no effect
+        assert_eq!(m.current_target_for("d"), 1_478_400);
+        m.vote("d", "idle", Some(633_600));
+        assert_eq!(m.current_target_for("d"), 633_600);
+        m.vote("d", "idle", None);
+        assert_eq!(m.current_target_for("d"), 1_478_400);
+        m.vote("d", "idle", Some(633_600));
+        m.clear_all_votes(Some("idle")); // a profile switch keeps the idle vote: no unpause/repause flap
+        assert_eq!(m.current_target_for("d"), 633_600);
+        m.clear_all_votes(None);
+        assert_eq!(m.current_target_for("d"), 2_956_800);
     }
 
     #[test]

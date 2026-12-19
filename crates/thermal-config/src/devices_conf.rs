@@ -17,7 +17,7 @@ pub fn parse_devices_conf(text: &str) -> Vec<CoolingDeviceSpec> {
                             cooling_name: f.get("cooling_name").cloned(),
                             sysfs_path: f.get("path").cloned(),
                             def_target: f.get("def_target").and_then(|v| v.parse().ok()).unwrap_or(0),
-                            select_higher: f.get("select_higher").and_then(|v| v.parse::<i32>().ok()).unwrap_or(1) != 0,
+                            select_higher: f.get("select_higher").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0) != 0, // C default
                         });
                     }
                 }

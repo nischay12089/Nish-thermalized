@@ -53,6 +53,8 @@ pub struct ColorOsSceneManager {
     scene_stamp: Option<(PathBuf, SystemTime)>,
     /// Logged once: the app's table exists but can't be read (usually a missing SELinux rule).
     app_scene_warned: bool,
+    /// `ro.bootmode == charger` (`is_bootmode_match("charger")`).
+    charger_mode: bool,
 }
 
 impl Default for ColorOsSceneManager {
@@ -83,6 +85,7 @@ impl ColorOsSceneManager {
             scene_path: PathBuf::from(SCENE_JSON_PATH),
             scene_stamp: None,
             app_scene_warned: false,
+            charger_mode: get_system_property("ro.bootmode").as_deref() == Some("charger"),
         }
     }
 
@@ -124,9 +127,9 @@ impl ColorOsSceneManager {
             .unwrap_or(-22)
             != 0;
 
-        self.screen_on = read_int_file(Path::new("/sys/class/thermal/thermal_message/screen_state"))
-            .unwrap_or(1)
-            != 0;
+        // `devices_init`: in charger (power-off charging) mode the screen counts as off.
+        self.screen_on = !self.charger_mode
+            && read_int_file(Path::new("/sys/class/thermal/thermal_message/screen_state")).unwrap_or(1) != 0;
 
         // `charger_temp_thread`: a value in 0..=8 is a level in degC; anything else is ignored.
         if let Some(level @ 0..=8) =
@@ -142,7 +145,9 @@ impl ColorOsSceneManager {
         self.reload_scene_config();
         let detected_pm = self.detect_coloros_power_mode();
         let new_pm = self.scene.power_mode.unwrap_or(detected_pm);
-        let fg_pkg = detect_foreground_package();
+        // With the screen off `classify` ignores the package, so skip the scan (it costs a pass over
+        // top-app's pids and an SELinux denial on /proc/oplus_power every time).
+        let fg_pkg = if self.screen_on { detect_foreground_package() } else { String::new() };
 
         // Clear external sconfig override if the user switched foreground apps
         if let Some((_, ref ovr_pkg)) = self.external_override {
@@ -174,7 +179,7 @@ impl ColorOsSceneManager {
                 new_pm,
                 self.usb_online,
                 self.screen_on,
-                game_optimize_setting(),
+                GAME_OPTIMIZE,
                 read_int_file(Path::new("/sys/class/power_supply/battery/temp")),
             );
             pick_forced(self.scene.force, auto, self.usb_online, self.screen_on)
@@ -190,23 +195,20 @@ impl ColorOsSceneManager {
         }
     }
 
+    /// Screen on, no battery saver, no profile forced from PifManager: the built-in heat ladder owns the
+    /// CPU/GPU caps and the per-app profile keeps only its other rules (charging, brightness, modem...).
+    pub fn full_clocks(&self) -> bool {
+        self.screen_on
+            && self.scene.force.is_none()
+            && !matches!(self.power_mode, PowerMode::LowPower | PowerMode::SuperEndurance)
+    }
+
     fn sync_sconfig_sysfs(&mut self, val: i32) {
         self.last_written_sconfig = Some(val);
         let _ = fs::write(SCONFIG_PATH, val.to_string());
     }
 
     fn detect_coloros_power_mode(&mut self) -> PowerMode {
-        // Optional direct property override for quick runtime testing (`persist.vendor.nish.power_mode`)
-        if let Some(ovr) = get_system_property("persist.vendor.nish.power_mode") {
-            match ovr.as_str() {
-                "high" | "perf" | "high_performance" => return PowerMode::HighPerformance,
-                "low" | "powersave" | "low_power" => return PowerMode::LowPower,
-                "super" | "endurance" => return PowerMode::SuperEndurance,
-                "balanced" | "normal" => return PowerMode::Balanced,
-                _ => {}
-            }
-        }
-
         // Re-scan ColorOS settings_system.xml only when its mtime changes
         if let Ok(meta) = fs::metadata(SETTINGS_SYSTEM_XML) {
             let mtime = meta.modified().ok();
@@ -291,8 +293,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Reads the top foreground package using `/dev/cpuset/top-app/cgroup.procs` and
-/// ColorOS `/proc/oplus_power/top_process`.
+/// Reads the top foreground package from `/dev/cpuset/top-app/cgroup.procs`.
 fn detect_foreground_package() -> String {
     // 1. /dev/cpuset/top-app/cgroup.procs: the focused app is its app-uid process at oom_score_adj 0.
     if let Ok(procs) = fs::read_to_string("/dev/cpuset/top-app/cgroup.procs") {
@@ -303,23 +304,8 @@ fn detect_foreground_package() -> String {
         }
     }
 
-    // 2. Fallback to ColorOS /proc/oplus_power/top_process (`<pid> <score> <comm_suffix>`)
-    if let Ok(top) = fs::read_to_string("/proc/oplus_power/top_process") {
-        for line in top.lines() {
-            let mut parts = line.split_whitespace();
-            if let Some(pid) = parts.next() {
-                let cmd_path = format!("/proc/{pid}/cmdline");
-                if let Ok(raw) = fs::read(&cmd_path) {
-                    let first = raw.split(|&b| b == 0).next().unwrap_or(&[]);
-                    let pkg = String::from_utf8_lossy(first).trim().to_string();
-                    if is_app_package(&pkg) {
-                        return pkg;
-                    }
-                }
-            }
-        }
-    }
-
+    // ColorOS' /proc/oplus_power/top_process would be the fallback, but the mi_thermald domain may not
+    // search /proc/oplus_power: every try was an SELinux denial (36 in the first minute after boot).
     String::new()
 }
 
@@ -371,19 +357,8 @@ pub(crate) const APP_SCENE_DIR: &str = "/data/user_de/0/com.android.pifmanager/f
 const SCENE_JSON_MAX_BYTES: usize = 1 << 20;
 const BUILTIN_SCENE_JSON: &str = include_str!("../../../deploy/scene.json");
 
-/// `persist.vendor.nish.game_optimize`: HyperOS' "key_is_enable_optimize_game" (Game Turbo performance
-/// optimisation). `1` = tgame family, `0` = mgame, `auto` = follow performance mode like HyperOS' unset default.
-/// shortcut: HyperOS leaves it unset (off) on a fresh phone; the port defaults it on, flip if parity is wanted.
-const DEFAULT_GAME_OPTIMIZE: Option<bool> = Some(true);
-
-fn game_optimize_setting() -> Option<bool> {
-    match get_system_property("persist.vendor.nish.game_optimize").as_deref() {
-        Some("1" | "on" | "true") => Some(true),
-        Some("0" | "off" | "false") => Some(false),
-        Some("auto") => None,
-        _ => DEFAULT_GAME_OPTIMIZE,
-    }
-}
+/// Game Turbo optimisation is always on: games take the tgame family (HyperOS' `key_is_enable_optimize_game`).
+const GAME_OPTIMIZE: Option<bool> = Some(true);
 
 /// Applies the app's fixed profile (`"force_sconfig"`: No limits = 6, Gaming = 18, ...) on top of
 /// `auto`, the scene the per-app table picked (already screen-off / cold-charge aware).

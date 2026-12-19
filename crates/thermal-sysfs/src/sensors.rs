@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use thermal_ffi::tlog_info;
+
 use thermal_types::{
     SimulatedSensorDef, Temperature, TemperatureThreshold, TemperatureType, ThrottlingSeverity,
     VirtualSensorDef, THROTTLING_SEVERITY_COUNT,
@@ -90,6 +92,10 @@ pub struct SensorManager {
     /// Dynamic polling interval overrides set by `[MONITOR-SENSOR0]`
     /// AIDL-exposed sensors (stock QTI HAL table for SoC id 655)
     hal_entries: Vec<HalSensorEntry>,
+    /// Last good reading per virtual-sensor member zone (`generic_read_temp` keeps it on a failed read).
+    member_last: HashMap<String, i32>,
+    /// Consecutive >10 degC jumps held back per virtual sensor (`virtual_read_temp_v1` retries 3 times).
+    glitch_retries: HashMap<String, u8>,
 }
 
 impl SensorManager {
@@ -122,6 +128,8 @@ impl SensorManager {
             virtual_defs: HashMap::new(),
             history: HashMap::new(),
             hal_entries: build_hal_sensor_table(),
+            member_last: HashMap::new(),
+            glitch_retries: HashMap::new(),
         }
     }
 
@@ -209,12 +217,14 @@ impl SensorManager {
     }
 
     /// Refreshes all simulated (`BAT_SOC`, `TEMP_AWARE`) and virtual (`VIRTUAL-SENSOR0`)
-    /// sensors, updating their 3-sample history.
-    pub fn refresh_virtual_and_simulated(&mut self) {
+    /// sensors, updating their 3-sample history. Returns true when a virtual sample was held back as a
+    /// glitch: mi_thermald re-reads after `sleep(1)`, so the caller should refresh again in 1 s.
+    pub fn refresh_virtual_and_simulated(&mut self) -> bool {
+        let mut held = false;
         let sim_list: Vec<SimulatedSensorDef> = self.simulated_defs.values().cloned().collect();
         for sim in sim_list {
             let val = read_int_file(Path::new(&sim.path)).unwrap_or_else(|| {
-                if sim.name == "BAT_SOC" { 50 } else { 0 }
+                if sim.name == "BAT_SOC" { 100 } else { 0 } // mi_thermald's bat_soc_level default
             });
             self.history.entry(sim.name).or_default().push(val);
         }
@@ -227,19 +237,35 @@ impl SensorManager {
                 if w == 0 {
                     continue;
                 }
-                let mut t = self.read_physical_raw(sname).unwrap_or(0);
+                let last = self.member_last.get(sname).copied().unwrap_or(0);
+                let mut t = self.read_physical_raw(sname).unwrap_or(last);
                 if matches!(t, -40_000 | 125_000 | 0) {
                     // mi_thermald re-reads once when a zone reports an invalid sentinel
                     t = self.read_physical_raw(sname).unwrap_or(t);
                 }
+                self.member_last.insert(sname.clone(), t);
                 acc += w * t as i64;
             }
             if virt.weight_sum == 0 {
                 continue;
             }
-            let temp = (acc / virt.weight_sum) as i32 + virt.compensation_mc + comp;
-            self.history.entry(virt.name.clone()).or_default().push(temp);
+            let mut temp = (acc / virt.weight_sum) as i32 + virt.compensation_mc + comp;
+            if virt.name == SKIN_SENSOR {
+                let shells: Vec<Option<i32>> = HORAE_SHELL_ZONES.iter().map(|z| self.read_physical_raw(z)).collect();
+                temp = skin_with_shell(temp, &shells);
+            }
+            let h = self.history.entry(virt.name.clone()).or_default();
+            let retries = self.glitch_retries.entry(virt.name.clone()).or_default();
+            if is_glitch(temp, h.last_mc, *retries) {
+                *retries += 1;
+                held = true;
+                tlog_info!("{} temp glitch, temp: {temp} last temp: {}, retry count: {retries}", virt.name, h.last_mc);
+                continue;
+            }
+            *retries = 0;
+            h.push(temp);
         }
+        held
     }
 
     /// Reads any logical, virtual, simulated, or physical sensor (updating history for physical).
@@ -269,14 +295,10 @@ impl SensorManager {
     }
 
     /// Forecasts skin temperature `forecast_seconds` ahead (for AIDL V3 `forecastSkinTemperature`).
-    pub fn forecast_skin_temperature_c(&mut self, forecast_seconds: i32) -> f32 {
-        let sample = self.sensor_history("VIRTUAL-SENSOR0");
-        let poll_s = (self.effective_sensor_polling_ms("VIRTUAL-SENSOR0") as f32 / 1000.0).max(0.5);
-        // Smoothed slope in mC/sec over 2 polling intervals
-        let slope_mc_per_s = (sample.last_mc - sample.lastx3_mc) as f32 / (2.0 * poll_s);
-        let horizon = (forecast_seconds.clamp(0, 60)) as f32;
-        let predicted_mc = (sample.last_mc as f32 + slope_mc_per_s * horizon).clamp(0.0, 120_000.0);
-        predicted_mc / 1000.0
+    /// `interval_ms` is the real spacing of the skin samples (the voted polling period, 15 s when idle).
+    pub fn forecast_skin_temperature_c(&mut self, forecast_seconds: i32, interval_ms: u64) -> f32 {
+        let sample = self.sensor_history(SKIN_SENSOR);
+        forecast_c(&sample, interval_ms, forecast_seconds)
     }
 
     fn read_hal_value(&mut self, src: &HalSensorSource) -> Option<f32> {
@@ -313,7 +335,8 @@ impl SensorManager {
         &mut self,
         filter_type: Option<TemperatureType>,
     ) -> (Vec<Temperature>, Vec<Temperature>) {
-        self.refresh_virtual_and_simulated();
+        // Virtual sensors come from their last refresh (the engine's polling period): refreshing here
+        // re-read the six slow ADC thermistors on every pass, ~8x stock mi_thermald's rate.
         let mut out = Vec::with_capacity(self.hal_entries.len());
         let mut changed = Vec::new();
 
@@ -413,6 +436,33 @@ fn sev_shut(severe: f32, shutdown: f32) -> [f32; 7] {
     [NAN, NAN, NAN, severe, NAN, NAN, shutdown]
 }
 
+/// Linear forecast over the last two sample intervals (`last` vs `lastx3`), horizon capped at 60 s.
+fn forecast_c(sample: &SensorSample, interval_ms: u64, forecast_seconds: i32) -> f32 {
+    let interval_s = (interval_ms as f32 / 1000.0).max(0.5);
+    let slope_mc_per_s = (sample.last_mc - sample.lastx3_mc) as f32 / (2.0 * interval_s);
+    let horizon = forecast_seconds.clamp(0, 60) as f32;
+    (sample.last_mc as f32 + slope_mc_per_s * horizon).clamp(0.0, 120_000.0) / 1000.0
+}
+
+/// `virtual_read_temp_v1`: a step of more than 10 degC from a non-zero last value is re-sampled up to
+/// three times before it is accepted.
+fn is_glitch(temp_mc: i32, last_mc: i32, retries: u8) -> bool {
+    retries <= 2 && last_mc != 0 && (temp_mc - last_mc).abs() >= 10_001
+}
+
+/// mi_thermald's skin estimate, which every profile's rules use.
+const SKIN_SENSOR: &str = "VIRTUAL-SENSOR0";
+/// ColorOS `horae` writes its shell temperature to `/proc/shell-temp`; the `horae_shell_temp` module
+/// mirrors it in these zones (the input of `oplus_ipa_thermal`). Readable as `sysfs_thermal`.
+const HORAE_SHELL_ZONES: [&str; 3] = ["shell_front", "shell_frame", "shell_back"];
+
+/// The skin the rules see: the hotter of mi_thermald's formula and horae's shell temperature, so the
+/// port never throttles less than either model. Shell readings outside 0..100 degC (horae not running,
+/// zone missing) are ignored.
+pub fn skin_with_shell(formula_mc: i32, shells_mc: &[Option<i32>]) -> i32 {
+    shells_mc.iter().flatten().copied().filter(|t| (1..100_000).contains(t)).fold(formula_mc, i32::max)
+}
+
 /// Stock `android.hardware.thermal-service.qti` table for SoC id 655 (`g_soc_therm_map`) plus the
 /// common battery / vbat / socd entries every non-automotive target gets. Temperatures in °C.
 fn build_hal_sensor_table() -> Vec<HalSensorEntry> {
@@ -452,10 +502,45 @@ fn build_hal_sensor_table() -> Vec<HalSensorEntry> {
     push("skin", TemperatureType::Skin, HalSensorSource::VirtualMc("VIRTUAL-SENSOR0"),
          [NAN, 48.0, 49.0, 50.0, 60.0, 61.0, 90.0], no_cold, true, 2.0);
 
+    // Reported only (no thresholds, so never a throttling event): horae's own shell temperature.
+    push("shell", TemperatureType::Skin, HalSensorSource::MaxZonesMc(HORAE_SHELL_ZONES.to_vec()), [NAN; 7], no_cold, true, 2.0);
+
     push("battery", TemperatureType::Battery, HalSensorSource::BatteryTempC, sev_shut(80.0, 90.0), no_cold, true, 5.0);
     push("ibat", TemperatureType::BclCurrent, HalSensorSource::BclCurrentA("pm7550ba-ibat-lvl0"), sev_shut(7.0, 9.0), no_cold, true, 0.005);
     push("vbat", TemperatureType::BclVoltage, HalSensorSource::BclVoltageV("vbat"), [NAN; 7], [NAN, NAN, NAN, 3.2, NAN, NAN, 3.0], false, 0.005);
     push("socd", TemperatureType::BclPercentage, HalSensorSource::BclPercent("socd"), sev_shut(90.0, 99.0), no_cold, true, 5.0);
 
     v
+}
+
+#[cfg(test)]
+mod skin_tests {
+    use super::{forecast_c, is_glitch, skin_with_shell, SensorSample};
+
+    #[test]
+    fn forecast_uses_the_real_sample_spacing() {
+        let s = SensorSample { last_mc: 40_000, lastx2_mc: 39_000, lastx3_mc: 38_000, ..Default::default() };
+        // +2 degC over two 5 s intervals = 0.2 degC/s -> +2 degC in 10 s
+        assert!((forecast_c(&s, 5_000, 10) - 42.0).abs() < 1e-3);
+        // the same samples 1 s apart are a 5x steeper slope
+        assert!((forecast_c(&s, 1_000, 10) - 50.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_jump_over_10c_is_held_three_times_then_accepted() {
+        assert!(is_glitch(48_000, 37_000, 0));
+        assert!(is_glitch(26_000, 37_000, 2));
+        assert!(!is_glitch(48_000, 37_000, 3));
+        assert!(!is_glitch(47_000, 37_000, 0)); // exactly 10 degC is not a glitch
+        assert!(!is_glitch(48_000, 0, 0)); // first sample
+    }
+
+    #[test]
+    fn skin_is_the_hotter_valid_reading() {
+        assert_eq!(skin_with_shell(35_000, &[Some(36_700), Some(36_800), None]), 36_800);
+        assert_eq!(skin_with_shell(41_000, &[Some(36_700)]), 41_000);
+        // horae absent or bogus: the formula alone
+        assert_eq!(skin_with_shell(35_000, &[None, Some(0), Some(-273_000), Some(150_000)]), 35_000);
+        assert_eq!(skin_with_shell(35_000, &[]), 35_000);
+    }
 }

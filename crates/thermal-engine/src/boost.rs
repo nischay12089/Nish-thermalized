@@ -85,7 +85,8 @@ pub fn parse_boost_message(msg: &str) -> Option<BoostRequest> {
 
 #[derive(Debug, Default)]
 pub struct BoostController {
-    deadline_ms: Option<u64>,
+    /// When the active boost expires; part of the loop's deadline list so restore is on time.
+    pub deadline_ms: Option<u64>,
 }
 
 fn set_power_save_boost(on: bool) {

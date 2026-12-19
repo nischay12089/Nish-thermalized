@@ -8,6 +8,8 @@ pub mod algo_sic;
 pub mod algo_ss;
 pub mod boost;
 pub mod client_server;
+pub mod heat;
+pub mod idle;
 pub mod scene;
 
 use std::fs;
@@ -28,6 +30,7 @@ use crate::algo_monitor::MonitorState;
 use crate::algo_sic::SicState;
 use crate::algo_ss::SsState;
 use crate::boost::BoostController;
+use crate::idle::IdleState;
 use crate::scene::ColorOsSceneManager;
 
 pub type HalEventCallback = Box<dyn Fn(&[Temperature], &[CoolingDevice]) + Send + Sync + 'static>;
@@ -53,6 +56,20 @@ pub struct EngineCore {
     boost: BoostController,
     /// State of the ColorOS thermal-client sockets (`client_server`).
     pub clients: Arc<client_server::ClientServer>,
+
+    /// Screen-off idle mode (`idle.rs`), the devices it voted on, and the skin temp it compares with `hot`.
+    idle: IdleState,
+    idle_voted: Vec<String>,
+    skin_mc: i32,
+    /// The next virtual refresh re-samples a held glitch: it is not subject to the idle floor.
+    glitch_retry: bool,
+    /// The built-in 51-59 degC ladder owns the CPU/GPU caps (profile CPU/GPU rules dropped at load).
+    full_clocks: bool,
+    heat: heat::Heat,
+    heat_step: Option<usize>,
+    /// Spacing of the last two virtual refreshes, for the skin forecast.
+    refresh_gap_ms: u64,
+    last_refresh_ms: u64,
 
     start_instant: Instant,
     next_virtual_refresh_ms: u64,
@@ -90,6 +107,15 @@ impl EngineCore {
             virtual_sensors,
             boost: BoostController::default(),
             clients: Arc::default(),
+            idle: IdleState::Active,
+            idle_voted: Vec::new(),
+            skin_mc: 0,
+            glitch_retry: false,
+            full_clocks: false,
+            heat: heat::Heat::default(),
+            heat_step: None,
+            refresh_gap_ms: DEFAULT_SENSOR_POLL_MS,
+            last_refresh_ms: 0,
             start_instant: Instant::now(),
             next_virtual_refresh_ms: 0,
             last_scene_check_ms: 0,
@@ -113,12 +139,15 @@ impl EngineCore {
             return;
         };
         Self::register_sensors(&mut self.sensors, &mut self.devices, &mut self.virtual_sensors, &prof);
-        self.devices.clear_all_votes();
+        self.devices.clear_all_votes(Some("idle")); // idle votes outlive the switch: no unpause/repause flap
 
         let ThermalProfile { source_name, monitor_rules, ss_rules, sic_rules, .. } = prof;
         let (sensors, devices) = (&self.sensors, &self.devices);
+        let full_clocks = self.scene.full_clocks();
         let usable = |sensor: &str, devs: &[String]| {
-            sensors.has_sensor(sensor) && devs.iter().all(|d| devices.has_device(d))
+            sensors.has_sensor(sensor)
+                && devs.iter().all(|d| devices.has_device(d))
+                && !(full_clocks && devs.iter().any(|d| heat::owns(d)))
         };
         let (m0, s0, c0) = (monitor_rules.len(), ss_rules.len(), sic_rules.len());
         self.monitors = monitor_rules
@@ -144,6 +173,11 @@ impl EngineCore {
             self.monitors.len(), m0, self.ss_rules.len(), s0, self.sic_rules.len(), c0
         );
         self.active_profile_name = source_name;
+        // clear_all_votes dropped the ladder's votes: start it over for the new profile.
+        self.full_clocks = full_clocks;
+        self.heat = heat::Heat::default();
+        self.heat_step = None;
+        self.apply_heat_votes();
         self.next_virtual_refresh_ms = now_ms;
         self.evaluate_due(now_ms, true);
     }
@@ -194,16 +228,31 @@ impl EngineCore {
         let now_ms = self.now_ms();
         self.tick_count += 1;
 
-        if now_ms >= self.next_virtual_refresh_ms {
-            self.sensors.refresh_virtual_and_simulated();
-            self.next_virtual_refresh_ms = now_ms + self.sensor_poll_ms();
+        // Sensors are read at the profile's polling period; the AIDL change sweep rides on the same pass.
+        let refreshed = now_ms >= self.next_virtual_refresh_ms;
+        if refreshed {
+            let glitch = self.sensors.refresh_virtual_and_simulated();
+            self.skin_mc = self.sensors.read_sensor_mc("VIRTUAL-SENSOR0");
+            self.glitch_retry = glitch;
+            if !glitch {
+                self.refresh_gap_ms = now_ms.saturating_sub(self.last_refresh_ms).max(MIN_WAKE_MS);
+                self.last_refresh_ms = now_ms;
+            }
+            self.next_virtual_refresh_ms = now_ms + if glitch { 1000 } else { self.sensor_poll_ms() };
+            self.apply_heat_votes();
         }
 
         if force_scene_check || now_ms.saturating_sub(self.last_scene_check_ms) >= SCENE_CHECK_MS {
             let (prev_chg, prev_screen) = (self.scene.charger_temp_mc, self.scene.screen_on);
-            if let Some((sc, _)) = self.scene.refresh(false) {
+            let switched = self.scene.refresh(false);
+            self.update_idle(now_ms);
+            if let Some((sc, _)) = switched {
                 self.devices.set_screen_on(self.scene.screen_on);
                 self.apply_sconfig_switch(sc, now_ms);
+            } else if self.scene.full_clocks() != self.full_clocks {
+                // Screen or power mode changed without a new sconfig: reload it to add or drop its CPU/GPU rules.
+                self.devices.set_screen_on(self.scene.screen_on);
+                self.apply_sconfig_switch(self.scene.active_sconfig, now_ms);
             } else if self.scene.charger_temp_mc != prev_chg || self.scene.screen_on != prev_screen {
                 self.devices.set_screen_on(self.scene.screen_on);
                 for sic in &mut self.sic_rules {
@@ -212,13 +261,63 @@ impl EngineCore {
             }
             self.last_scene_check_ms = now_ms;
         }
+        self.update_idle(now_ms); // Pending -> Idle needs no scene change
 
         self.boost.check_expired(now_ms, &mut self.devices);
         self.evaluate_due(now_ms, false);
 
+        if !refreshed {
+            return (Vec::new(), Vec::new());
+        }
         let (_, changed_temps) = self.sensors.read_aidl_temperatures(None);
         let (_, changed_cdevs) = self.devices.read_aidl_cooling_devices(None);
         (changed_temps, changed_cdevs)
+    }
+
+    fn update_idle(&mut self, now_ms: u64) {
+        let next = self.idle.next(self.scene.screen_on, self.scene.usb_online, now_ms, idle::ENTER_DELAY_MS);
+        if (next == IdleState::Idle) != (self.idle == IdleState::Idle) {
+            tlog_info!("idle mode {}", if next == IdleState::Idle { "on" } else { "off" });
+            self.idle = next;
+            self.apply_idle_votes();
+        } else {
+            self.idle = next;
+        }
+    }
+
+    /// Votes `idle::VOTES` as voter `"idle"` while idle and withdraws every earlier idle vote otherwise.
+    /// Votes the ladder step for the current skin temperature (full clocks only); re-votes only on a step change.
+    fn apply_heat_votes(&mut self) {
+        let step = if self.full_clocks { self.heat.step(self.skin_mc) } else { None };
+        if step == self.heat_step {
+            return;
+        }
+        tlog_info!("heat ladder step {:?} -> {:?} at skin {} mC", self.heat_step, step, self.skin_mc);
+        self.heat_step = step;
+        for &(dev, caps) in heat::LADDER {
+            if !self.devices.has_device(dev) {
+                continue;
+            }
+            let v = step.map(|i| idle::snap_down(caps[i], self.devices.discrete_levels_for(dev)));
+            self.devices.vote(dev, "heat", v);
+        }
+    }
+
+    fn apply_idle_votes(&mut self) {
+        for dev in std::mem::take(&mut self.idle_voted) {
+            self.devices.vote(&dev, "idle", None);
+        }
+        if self.idle != IdleState::Idle {
+            return;
+        }
+        for &(dev, val) in idle::VOTES {
+            if !self.devices.has_device(dev) {
+                continue;
+            }
+            let v = idle::snap_down(val, self.devices.discrete_levels_for(dev));
+            self.devices.vote(dev, "idle", Some(v));
+            self.idle_voted.push(dev.to_string());
+        }
     }
 
     /// Shortest polling period among the virtual sensors (each is a device, see
@@ -239,9 +338,18 @@ impl EngineCore {
             .chain(self.ss_rules.iter().map(|s| s.next_due_ms))
             .chain(self.sic_rules.iter().map(|s| s.next_due_ms))
             .chain([self.next_virtual_refresh_ms, self.last_scene_check_ms + SCENE_CHECK_MS])
+            .chain(self.idle.deadline_ms(idle::ENTER_DELAY_MS))
             .min()
             .unwrap_or(now + MAX_WAKE_MS);
-        due.saturating_sub(now).clamp(MIN_WAKE_MS, MAX_WAKE_MS)
+        // Idle: rules and the scene poll just run late; screen-on and charger arrive by inotify.
+        let floor = idle::wait_floor_ms(self.idle, self.skin_mc, MIN_WAKE_MS);
+        let slow = due.saturating_sub(now).clamp(floor, MAX_WAKE_MS.max(floor));
+        // Boost expiry and a glitch re-sample keep their own time even while idle.
+        let fast = self.boost.deadline_ms.into_iter()
+            .chain(self.glitch_retry.then_some(self.next_virtual_refresh_ms))
+            .min()
+            .map_or(u64::MAX, |d| d.saturating_sub(now).max(MIN_WAKE_MS));
+        slow.min(fast)
     }
 
     fn evaluate_due(&mut self, now_ms: u64, switching: bool) {
@@ -279,7 +387,7 @@ impl EngineCore {
     }
 
     pub fn forecast_skin(&mut self, seconds: i32) -> f32 {
-        self.sensors.forecast_skin_temperature_c(seconds)
+        self.sensors.forecast_skin_temperature_c(seconds, self.refresh_gap_ms)
     }
 
     pub fn format_diagnostic_dump(&mut self) -> String {
@@ -301,14 +409,15 @@ impl EngineCore {
             self.active_profile_name
         ));
         out.push_str(&format!(
-            "Foreground: '{}' | ScreenOn: {} | UsbOnline: {} | cpu_nolimit_temp: {}\n",
+            "Foreground: '{}' | ScreenOn: {} | UsbOnline: {} | cpu_nolimit_temp: {} | Idle: {:?} votes {:?}\n",
             self.scene.foreground_pkg, self.scene.screen_on, self.scene.usb_online,
-            self.scene.cpu_nolimit_temp_mc
+            self.scene.cpu_nolimit_temp_mc, self.idle, self.idle_voted
         ));
         out.push_str(&format!(
-            "VIRTUAL-SENSOR0: {:.3} C (poll {} ms)\n",
+            "VIRTUAL-SENSOR0: {:.3} C (poll {} ms) | full clocks: {} heat step {:?}\n",
             skin_mc as f32 / 1000.0,
-            self.devices.current_target_for("VIRTUAL-SENSOR0")
+            self.devices.current_target_for("VIRTUAL-SENSOR0"),
+            self.full_clocks, self.heat_step
         ));
         out.push_str(&format!(
             "Rules: monitor={} ss={} sic={}\nDevices off default:\n",
@@ -405,6 +514,7 @@ fn run_event_loop(
             timerfd_settime(tfd, 0, &its, std::ptr::null_mut());
         };
         arm(MIN_WAKE_MS);
+        let mut wait_ms = MAX_WAKE_MS;
 
         let mut ev_t = epoll_event {
             events: EPOLLIN,
@@ -418,6 +528,9 @@ fn run_event_loop(
         let mut wd_boost = -1;
         let mut wd_ttj = -1;
         let mut wd_special = -1;
+        // `device_screen_monitor` / `usb_monitor` / `charger_temp_thread` / `cpu_nolimit_temp_thread`:
+        // each change re-runs the scene check at once (lets the idle poll be slow).
+        let mut wd_state = [-1i32; 4];
         // PifManager's scene.json folder. Absent until the app first saves: retried on every pass.
         // Refused (no SELinux "watch"): given up after one try, the 2 s scene poll still applies it.
         let app_dir = CString::new(crate::scene::APP_SCENE_DIR).unwrap();
@@ -428,13 +541,18 @@ fn run_event_loop(
             let add_w = |p: &str| -> i32 {
                 CString::new(p)
                     .ok()
-                    .map(|cs| inotify_add_watch(ifd, cs.as_ptr(), IN_MODIFY | IN_CLOSE_WRITE))
+                    // IN_MODIFY only, like mi_thermald: the framework writes screen_state without a close,
+                    // and adding IN_CLOSE_WRITE delivered every `echo` to the boost node twice.
+                    .map(|cs| inotify_add_watch(ifd, cs.as_ptr(), IN_MODIFY))
                     .unwrap_or(-1)
             };
             wd_sconfig = add_w("/sys/class/thermal/thermal_message/sconfig");
             wd_boost = add_w("/sys/class/thermal/thermal_message/boost");
             wd_ttj = add_w("/sys/class/thermal/thermal_message/dynamic_tj");
             wd_special = add_w("/sys/class/thermal/thermal_message/special_cpu_limit");
+            for (wd, node) in wd_state.iter_mut().zip(["screen_state", "usb_online", "charger_temp", "cpu_nolimit_temp"]) {
+                *wd = add_w(&format!("/sys/class/thermal/thermal_message/{node}"));
+            }
 
             wd_app = watch_app();
 
@@ -461,7 +579,8 @@ fn run_event_loop(
         }; 8];
 
         while running.load(Ordering::Relaxed) {
-            let nfds = epoll_wait(epfd, events.as_mut_ptr(), events.len() as i32, MAX_WAKE_MS as i32);
+            // Backstop only: the timerfd is the real deadline.
+            let nfds = epoll_wait(epfd, events.as_mut_ptr(), events.len() as i32, (wait_ms + 1000) as i32);
             if nfds <= 0 {
                 continue;
             }
@@ -492,7 +611,7 @@ fn run_event_loop(
                             let mut off = 0usize;
                             while off + size_of::<inotify_event>() <= n as usize {
                                 let iev = &*(ibuf.as_ptr().add(off) as *const inotify_event);
-                                if iev.wd == wd_sconfig {
+                                if iev.wd == wd_sconfig || (iev.wd >= 0 && wd_state.contains(&iev.wd)) {
                                     force_scene = true;
                                     do_step = true;
                                 } else if iev.wd == wd_boost {
@@ -534,7 +653,8 @@ fn run_event_loop(
                 dispatch_step(&core, force_scene, &callback);
             }
             if let Ok(c) = core.lock() {
-                arm(c.next_wake_ms());
+                wait_ms = c.next_wake_ms();
+                arm(wait_ms);
             }
         }
 

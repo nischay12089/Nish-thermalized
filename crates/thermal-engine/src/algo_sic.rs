@@ -124,7 +124,8 @@ impl SicState {
                         let delta3 = self.rule.kc[t_idx] * (ek - 2 * ek_1 + ek_2);
                         let delta = (delta1 + delta2 + delta3) / 1000;
 
-                        (self.output_ua + delta).clamp(min_ua, max_ua)
+                        // max-then-min like C (`i64::clamp` would panic on a config with min > max)
+                        (self.output_ua + delta).min(max_ua).max(min_ua)
                     };
 
                     self.output_ua = next_ua;
@@ -136,3 +137,4 @@ impl SicState {
         self.next_due_ms = now_ms + (self.rule.polling_ms as u64);
     }
 }
+
