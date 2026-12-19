@@ -245,20 +245,11 @@ re-read on mtime change, built-in fallback; see the README). Host tests: `cargo 
 | Screen off | 27 if on charger | 0, or 27 only when charging with the battery below 15 C (the `LowTempCharge` row), else `normal`; performance mode 50. The 15 C figure is inferred from a constant in `MiuiBatteryIntelligence` (`mTemp >= 150`); `onyx` is not in its `MIUI_SUPPORT_LOW_TEMP_PRODUCT` list and the broadcast also needs an HVDCP/PD-PPS charger, so on this phone the HyperOS row may never fire. `/sys/class/power_supply/battery/temp` reads `345` (tenths of a degree) as root; access from the `mi_thermald` domain was not tested, and if it is denied the 27 path is simply never taken |
 | Battery saver | `hp-*` | unchanged (port extension, not HyperOS: HyperOS saver behaves like balanced and 500/501 are its IEC battery test) |
 
-### The one switch: `persist.vendor.nish.game_optimize`
+### Game Turbo optimisation: fixed on
 
-Stands in for Game Turbo's "performance optimization" (`key_is_enable_optimize_game`).
-
-| Value | Meaning |
-|---|---|
-| `1` / `on` / unset | games use the tgame family (`DEFAULT_GAME_OPTIMIZE = Some(true)`) |
-| `0` / `off` | mgame for every game, even in performance mode (HyperOS: an explicit off beats performance mode) |
-| `auto` | exactly HyperOS' unset behaviour: mgame, tgame in performance mode |
-
-**Default choice.** HyperOS ships the switch off, which makes a fresh HyperOS phone behave like the old port. The port
-defaults it on because the goal is better game performance and the `tgame` profile is the lever that exists in the
-shipped config (section 5). That is a deliberate deviation from parity; `setprop persist.vendor.nish.game_optimize auto`
-restores it. Not measured on the phone.
+Stands in for Game Turbo's "performance optimization" (`key_is_enable_optimize_game`): games use the tgame family
+(`GAME_OPTIMIZE = Some(true)` in `scene.rs`). HyperOS ships it off; the port fixes it on with no property to change it.
+With the screen on outside battery saver its CPU/GPU caps are replaced by the built-in ladder, so it mainly changes the charging and other non-CPU rules.
 
 ### Not done
 

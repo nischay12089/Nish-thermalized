@@ -20,6 +20,10 @@ and sensor mapping is read at start-up from the device's own `thermal-*.conf` fi
   The region map (`thermal-map.conf`, `thermal-map-global.conf`, `thermal-map-india.conf`) is picked from
   `ro.boot.hwversion` through `thermal-region-map.conf`, exactly like mi_thermald's `parse_thermal_map`.
 - **Scenario switching.** ColorOS state (foreground app, power mode, charger, screen) selects an `sconfig`.
+- **Full clocks with the screen on.** Outside battery saver (and unless PifManager forces a profile) the per-app
+  profile still loads, but its CPU/GPU rules (cpuN caps, cpu-cluster cooling, core pause, gpu) are dropped and a
+  built-in ladder (`heat.rs`) owns them: no cap below 51 degC skin, then a step every 2 degC to the stock floor at
+  59 degC. The profile's charge-current, brightness, modem and other rules stay.
   The `[sconfig:file]` map picks the profile file, with fallback to the global-mode file and then
   `thermal-backup.conf`.
 - **Rules.**
@@ -31,9 +35,13 @@ and sensor mapping is read at start-up from the device's own `thermal-*.conf` fi
   lowest. Writes happen only on change. Includes `cpu_limits`, hotplug, screen-state encoding for the charging
   devices, boost (`thermal_message/boost`) and dynamic TTJ (`thermal_message/dynamic_tj`).
 - **Virtual sensors.** Weighted sums with compensation. The polling period is itself a device that
-  `[MONITOR-SENSOR0]` rules vote on.
+  `[MONITOR-SENSOR0]` rules vote on. The skin sensor is the hotter of that formula and ColorOS horae's shell temperature.
+- **Screen-off idle.** Screen off and unplugged for 60 s: the loop polls at most every 15 s (normal again from 39 degC skin),
+  cpu2-7 are paused (little cluster only) and cpu0 is capped; screen on or charger in undoes it at once (inotify).
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the crate layout, data flow and the mapping to mi_thermald's sources.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the crate layout and data flow, [docs/MI_THERMALD_MAPPING.md](docs/MI_THERMALD_MAPPING.md)
+for every mi_thermald function and its Rust counterpart, and [docs/KERNEL_NODES.md](docs/KERNEL_NODES.md) for the phone's CPU, GPU,
+thermal, battery and radio nodes.
 
 ## Sensor detection
 
@@ -62,7 +70,7 @@ Invalid readings are handled like mi_thermald: a zone at or below -200 degC (a d
 
 **Other sensors the rules use.**
 
-* `BAT_SOC`: `/sys/class/power_supply/battery/capacity`, polled every 10 s (50 % if unreadable). The battery-current-limit
+* `BAT_SOC`: `/sys/class/power_supply/battery/capacity`, polled at the profile's polling period (100 % if unreadable, like mi_thermald). The battery-current-limit
   rules cap CPU clusters or hotplug cores when charge is very low.
 * `TEMP_AWARE`: `/sys/class/power_debug/temp_aware`, polled every 10 s; drives the temperature-aware limit rules.
 * `flash_therm`: a plain zone, read directly. In the normal profile it votes `temp_state` at 60 degC and 65 degC.
@@ -195,7 +203,7 @@ same file, so a missing or broken file never leaves the engine without a classif
 - `packages` match the whole package name (case-sensitive; a `:service` process suffix is ignored). `keywords` are
   lowercase substrings of the lowercased package. A scene needs at least one of them.
 - `sconfig` is the plain sconfig id (the numbers in the sconfig table above). The optional `performance`, `optimize`
-  (Game Turbo optimisation on, `persist.vendor.nish.game_optimize`) and `battery_saver` ids replace it in that state;
+  (Game Turbo optimisation, always on) and `battery_saver` ids replace it in that state;
   priority is battery saver, then optimize, then performance.
 - `cold_charge`: screen off, charger online and battery below `below_dc` (tenths of degC) gives that sconfig.
 - Unknown keys (`name`, `_comment`) are ignored. The file must be under 1 MiB, `version` must be 1.
