@@ -435,6 +435,8 @@ pub struct SceneConfig {
 pub struct ChargePolicy {
     pub max_ua: Option<i64>,
     pub limit_pct: Option<i32>,
+    /// `"top_speed"`: ask the board's `smart_charge` driver for its boosted charge current, see `charge.rs`.
+    pub top_speed: bool,
 }
 
 impl SceneConfig {
@@ -492,6 +494,11 @@ impl SceneConfig {
                 ChargePolicy {
                     max_ua: int("max_ma", 500, 30_000)?.map(|ma| ma * 1000),
                     limit_pct: int("limit", 50, 100)?.filter(|&p| p < 100).map(|p| p as i32),
+                    top_speed: match o.get("top_speed") {
+                        None | Some(Value::Null) => false,
+                        Some(Value::Bool(b)) => *b,
+                        _ => return Err("charge: 'top_speed' must be a bool".into()),
+                    },
                 }
             }
         };
@@ -686,11 +693,14 @@ mod tests {
     fn charge_fields_parse() {
         let with = |extra: &str| SceneConfig::parse(&MINI.replacen('{', &format!("{{{extra},"), 1));
         let c = with(r#""charge":{"max_ma":3800,"limit":80}"#).unwrap();
-        assert_eq!(c.charge, ChargePolicy { max_ua: Some(3_800_000), limit_pct: Some(80) });
+        assert_eq!(c.charge, ChargePolicy { max_ua: Some(3_800_000), limit_pct: Some(80), top_speed: false });
         assert_eq!(with(r#""charge":{"limit":100}"#).unwrap().charge, ChargePolicy::default()); // 100% = off
         assert_eq!(SceneConfig::parse(MINI).unwrap().charge, ChargePolicy::default());
         assert!(with(r#""charge":{"max_ma":100}"#).is_err());
         assert!(with(r#""charge":{"limit":20}"#).is_err());
+        let t = with(r#""charge":{"top_speed":true}"#).unwrap().charge;
+        assert_eq!(t, ChargePolicy { max_ua: None, limit_pct: None, top_speed: true });
+        assert!(with(r#""charge":{"top_speed":1}"#).is_err());
     }
 
     #[test]

@@ -52,7 +52,7 @@ name them are skipped (the port logs `monitor active/parsed` counts per profile)
 | mi_thermald device | Node on this phone | State at probe | Who else uses it on ColorOS |
 |---|---|---|---|
 | `temp_state`, `modem_limit`, `ntn_limit`, `poor_modem_limit`, `modem_level`, `wifi_limit`, `voice_limit`, `market_download_limit`, `torch_level`, `super_hdr`, `cloud_game`, `dynamic_ttj` | `thermal_message/*` | present, rw, 0 | `libqti-perfd` (`boost`, `dynamic_tj`, `balance_mode`) |
-| `thermal_fcc_override`, `thermal_fcc_override2` | `xm_power/charger/charger_thermal/wired_chg_curr{,2}` | present, rw, 8667000 | `oplus_chg` is ColorOS' own charger driver (`/sys/class/oplus_chg/{battery,usb,wireless,ac,common}`) |
+| `thermal_fcc_override`, `thermal_fcc_override2` | `xm_power/charger/charger_thermal/wired_chg_curr{,2}` | present, rw, 8667000 (the SIC PID loop's live output at probe time, not a ceiling — it moves with every vote; the real ceiling is `thermald-devices.conf`'s `def_target:22000000` and each `*-SIC-BAT` rule's first `max`, 15600 mA) | `oplus_chg` is ColorOS' own charger driver (`/sys/class/oplus_chg/{battery,usb,wireless,ac,common}`) |
 | `wireless_charge`, `mag_wireless_charge`, `wls_limit`, `revchg_bcl` | `xm_power/charger/*` | present, rw, 0 | |
 | `power_level` | `thermal/power_save/power_level` | present, rw, 100000000 | |
 | `gpu`, `battery`, `cdsp`, `cpu-cluster1..3` | cooling devices by type | present (e.g. `gpu` max 10, `battery` max 16, `cpu-cluster1` max 22) | |

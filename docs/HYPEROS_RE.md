@@ -268,3 +268,126 @@ With the screen on outside battery saver its CPU/GPU caps are replaced by the bu
 * Phone: **not flashed, not measured.** No before/after numbers exist for the scene change.
 * The HyperOS cloud config was not available, so the effective `thermal_group`, `needOptimize` and the Joyose command
   lists on a real HyperOS phone are unknown.
+
+## 9. Fast-charge speed tiers (NishTools' 15/33/90 W `ChargeTile`)
+
+Decompiled with jadx 1.5.3 (`system_ext/app/PowerKeeper/PowerKeeper.apk`, `product/app/Joyose/Joyose.apk`,
+`product/priv-app/MIUISecurityCenterGlobal/MIUISecurityCenterGlobal.apk`, dex strings scanned first to pick which of
+SecurityCenter's 6 dex files to decompile). Goal: find every write path HyperOS has that touches charge current, to
+check the app's `ChargeTile` (`SPEED_MA = {3800, 8400, 0}` mA, labelled "15 W"/"33 W"/"90 W",
+[ChargeTile.java](../../../framework-patch/app/src/com/android/nishtools/ChargeTile.java)) against it.
+
+1. **Joyose has no role here.** (verified) Its per-game telemetry record (`l0.e$a`) carries an `isCharging` boolean
+   purely as a logging field (for FPS/jank stats, `toString()` prints "isCharging: "). No charge-current write
+   anywhere in `classes.dex`.
+2. **PowerKeeper does not drive `thermal_fcc_override`/`wired_chg_curr` either.** (verified) Grepping all decompiled
+   sources for `fcc|wired_chg|chgCurr` matches only telemetry collectors (`ForegroundEndCollector`,
+   `BoardCollector`, ...) that log the word "charging", not the node. `DynamicTurboPowerHandler` ("dynamic turbo
+   power") looked promising from its name but is a battery-life **estimator**: it samples `average_current` /
+   `fg1_vol` (or the `IMiCharge` JNI shim's equivalent paths) to learn screen-on/off power draw for the remaining-time
+   estimate, including a `mIsFeatureFlip` path that sums two *separate* fuel gauges (`fg1_*`/`fg2_*`) for Xiaomi's
+   folding "Flip" phones with two physical battery packs — not relevant to a non-folding phone, and not a current
+   cap either way. `thermal_fcc_override` is written only by mi_thermald itself (`devices.c:736`, the `usb_monitor`
+   thread; see `MI_THERMALD_MAPPING.md`), never by an app.
+3. **Stock HyperOS has no 3-tier wattage selector.** (verified) The actual "Fast charging" UI lives in SecurityCenter
+   (`com.miui.powercenter.fastCharge.FastChargeActivity`, `classes3.dex`): one boolean `Settings.Secure` key
+   (`key_fast_charge_enabled`, on/off only), a separate notification toggle, and a `power_threshold` dropdown stored
+   as `(index + 1) * 10` (`key_fast_charge_power_threshold`, default 20). There is no "15/33/90 W" choice anywhere in
+   SecurityCenter, PowerKeeper or Joyose — NishTools' `ChargeTile` is the app's own design bolted onto the one knob
+   mi_thermald actually exposes (`thermal_fcc_override`), not a port of a stock feature. (A same-named
+   `AbstractC0844a`/`U5.c` "TURN_ON/OFF_FAST_CHARGE" pair turned out to be unrelated: it's the *reverse wireless
+   charging* (power-share) output-speed toggle, `IMiCharge.setWlsTxSpeed`, not the phone's own wired input.)
+4. **The twin `thermal_fcc_override2` node is real but genuinely idle on this firmware — not a missing vote.**
+   (verified, and worth recording so it isn't re-investigated as a bug later) `thermald-devices.conf` declares a
+   second device, tagged `#sic_node2`: `thermal_fcc_override2` -> `wired_chg_curr2`, same `def_target:22000000`,
+   same `select_higher:0` as device 1. `COLOROS_MAPPING.md` confirms both nodes exist and are `rw` on the ported
+   hardware too (both read back `8667000` when probed). That looked like a real dual-charge-pump gap — `charge.rs`
+   only votes device 1 — until checking every decrypted charge scene: `thermal-charge.conf`'s `[CHARGE-SIC-BAT]`,
+   `thermal-chg-only.conf`'s `[CHG-ONLY-SIC-BAT]` and `thermal-recharge.conf`'s `[RECHARGE-SIC-BAT]` all declare
+   `device thermal_fcc_override` alone — never `thermal_fcc_override+thermal_fcc_override2` (the devcfg "+"
+   multi-device syntax `algo_sic_chrono.c` actually parses, as seen on `CHARGE-MONITOR-BCL`'s
+   `cpu2+cpu5+cpu7`). Genuine HyperOS firmware's own SIC algorithm never drives node 2 either, so `charge.rs`
+   voting only `thermal_fcc_override` already matches stock behaviour exactly; this is not the gap.
+5. **Point 4 of an earlier draft of this section was wrong, corrected here after on-phone measurement
+   (2026-12-20).** It read `COLOROS_MAPPING.md`'s `wired_chg_curr` "present, rw, 8667000" as a fixed ceiling and
+   compared it against the "33 W" preset's 8,400,000 uA. `wired_chg_curr` is not a limit: it is the SIC PID loop's
+   live output (and the result of any votes on it), so "8667000" was one snapshot of a value that moves — on the
+   same phone, the same session read it at 8000000, 7543000, 5000000, 3468000, 3000000 (under `tgame`'s cooler SIC
+   cap) and 8400000 (with the app's "33 W" vote as the lowest). `COLOROS_MAPPING.md:55` now says this.
+   The real ceiling is config, not a probe: `thermald-devices.conf`'s `def_target:22000000` and every decrypted
+   `*-SIC-BAT` rule's first `max` entry, 15600 mA, confirmed across `normal`, `nolimits`, `charge`, `chg-only`,
+   `recharge`, `tgame`, `mgame` and `class0`. Against that real ceiling, "33 W" (8.4 A) and "90 W" (uncapped, so SIC
+   allows up to 15.6 A) are a real, large gap — they only read as similar when SIC has already pulled the cap below
+   8.4 A for some other reason (heat, scene), which is the intended stacking, not a bug. They will look identical on
+   a USB SDP cable (~0.65 A) that never approaches either cap; a real fast charger is needed to actually see the
+   tiers apart, and that had not been tried as of this measurement.
+   The driver accepted every write tried from 1000 to 8,400,000 uA; 0 and 1 were rejected (`charge.rs`'s existing
+   `STOP_UA = 1_000` comment already documents this).
+6. **Question 6 (1S vs 2S) is answered: 1S.** `voltage_now` read 3,552,000 uV at 18% while charging — about 3.55 V,
+   consistent with one cell (2S would read near 7 V). So `SPEED_MA`'s ~3.9 V-per-cell assumption holds and the
+   labels stay as they are: "15 W" (3.8 A) and "33 W" (8.4 A) are the app's votes against a 1S pack; "90 W" leaves
+   SIC's own 15.6 A ceiling (≈60 W at the battery, before charge-pump/adapter losses) as the only cap. No `SPEED_MA`
+   change is needed or was made.
+
+## 10. The real "top speed" mechanism: SecurityCenter's wired-charge-mode dropdown and `smart_charge`
+
+The user then asked why `nolimits` charges faster (answered above by the SIC curve comparison in section 9), and
+separately to check SecurityCenter specifically, since it "has the control of it." It does — a different, more
+direct mechanism than the SIC curve, and one that is **confirmed present on this exact phone**, not just on genuine
+Xiaomi hardware.
+
+1. **The real UI**: `com.miui.powercenter.charge.ChargeFeatureFragment` (`classes3.dex`, the actual "Charging"
+   settings page — distinct from `FastChargeActivity`'s simpler on/off screen found earlier) has a
+   `pref_key_charge_protection_wired_charge_mode` dropdown with up to three options, gated by device support flags:
+   `WIRED_STANDARD` (always), `WIRED_LOW_FAST` (if `AbstractC0867A.c0()`), and **`WIRED_TOP_SPEED_FAST`** (if
+   `U5.c.f()` — true for Xiaomi's own `odin`/`pissarropro`/`zeus`/`pissarroinpro` codenames, **or** the property
+   `persist.vendor.accelerate.charge`). (verified, jadx `--show-bad-code` to recover `onPreferenceChange`, 646
+   instructions jadx's normal pass couldn't decompile)
+2. **What each mode actually sets** — two plain `Settings.Secure` ints, nothing more at this layer:
+   `AbstractC0867A.X0(z)` sets `key_fast_charge_enabled` (1 for `WIRED_TOP_SPEED_FAST`, 0 otherwise) and
+   `AbstractC0867A.R0(ctx, z)` sets `pc_low_battery_fast_charge` (1 only for `WIRED_LOW_FAST`). Whatever reads
+   `key_fast_charge_enabled` to act on it was not found in PowerKeeper or SecurityCenter (one unused string
+   constant in PowerKeeper, no reader); presumably read natively (kernel ContentObserver or a HAL), not traced
+   further. (verified for the two Settings keys; the consumer is unverified)
+3. **The separate "Side Road Charge" boost** (`Q5.a`, `classes3.dex`, Settings key
+   `key_security_side_road_charge_state`): while plugged in (wired only), foreground app running (not home screen),
+   battery level above a cloud-set threshold, and the current `sconfig` scene on an allow-list (cloud property
+   `persist.vendor.smart.bypass.plus`), it posts a notification and writes the **`smart_chg`** IMiCharge path to
+   `1024 | enabled` (`Q5.a.v()`). This is a boost *while actively using the phone*, independent of the wired-mode
+   dropdown above.
+4. **`smart_chg` is real IMiCharge plumbing** (`o6.AbstractC0887l`, wraps `miui.util.IMiCharge`, the same shim
+   PowerKeeper's `DynamicTurboPowerHandler` uses for `average_current`/`fg1_vol`/etc. — see section 9 point 2) —
+   and it is a real path on this phone, confirmed live (2026-12-20):
+   `/sys/class/xm_power/charger/smart_charge/` exists with a real backing driver
+   (`driver -> .../bus/platform/drivers/smart_charge`, `of_node -> .../soc/smart_charge` — an actual devicetree
+   node, not a stub) and six leaf files: `smart_chg`, `smart_batt`, `smart_night` (`system:system`, mode 660, root
+   can read/write), `smart_ichg`, `smart_fv`, `smart_sic_mode` (mode 664, world-writable), plus `board_temp` and
+   `scene` as inputs. All six currently read `0` (idle — device was plugged but `smart_chg` never engaged, since
+   nothing on this ROM writes it; SecurityCenter doesn't run here). `smart_ichg` is documented elsewhere
+   (`KERNEL_NODES.md:950`) as "0 = no cap, non-zero caps charge current in uA" and `smart_sic_mode` as a "SIC mode
+   switch" — i.e. this subsystem can apparently override or bypass the SIC loop from section 9 entirely, separate
+   from `thermal_fcc_override`.
+5. **`persist.vendor.accelerate.charge` already reads `true` on this phone** (checked live), which is exactly the
+   property that unlocks `WIRED_TOP_SPEED_FAST` in stock SecurityCenter's dropdown (point 1). So the capability is
+   present and already enabled at the property level; nothing is driving it only because SecurityCenter isn't
+   running on this ROM.
+6. **Live test (2026-12-20, user-supervised): `smart_chg` does not visibly engage via a plain sysfs write, under
+   either a weak cable or a real charger.** Tried the exact value stock SecurityCenter writes (`1025` = `1024|1`
+   to enable, `1024`/`0` to disable), with `su`, four separate write/read cycles:
+   - Weak SDP cable (~91 mA draw): write `1025` -> read back `1024`. No change in `current_now` or `wired_chg_curr`.
+   - Real `USB_PD` charger (~2.3-2.6 A draw, battery 52%, nowhere near taper): same result, sampled every 2 s for
+     10 s. `current_now` and `wired_chg_curr` moved only within their normal SIC noise band; `smart_ichg` stayed
+     `0` throughout.
+   - The readback does not even consistently reflect the last write: `1025`->`1024`, then `1024`->`0`, then
+     `0`->`0`, across the same session. Something is transforming or ignoring the value between write and read;
+     it is not a plain stateful register from userspace's point of view.
+   - `persist.vendor.smart.bypass.plus` (the cloud-pushed allow-list "Side Road Charge" reads, section 10 point 3)
+     reads empty on this ROM — SecurityCenter has never populated it, consistent with it never running here.
+
+   **Conclusion: a raw `fs::write`/`echo` to `smart_chg` is not a reliable control path on this board**, at least
+   not alone. Either the real control goes through IMiCharge's native binder call rather than a bare sysfs write
+   (plausible — the driver may validate the caller, not just the bytes), or some other precondition (a populated
+   `persist.vendor.smart.bypass.plus`, a specific `scene` value, a running vendor service) gates it that a raw
+   write from `adb shell` does not satisfy. Not resolved. `smart_fv` and `smart_ichg` were never written, only
+   read, through every test above; the device was left at `smart_chg=0`/`smart_ichg=0`/`smart_fv=0`, its
+   resting state throughout this session.

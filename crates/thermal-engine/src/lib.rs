@@ -71,6 +71,9 @@ pub struct EngineCore {
     /// The app's charging controls: whether the stop-at-% limit holds charging, and the last "user" vote.
     charge_stopped: bool,
     charge_vote: Option<i64>,
+    /// Whether we last wrote `smart_chg` on (`charge.rs::write_top_speed`). ColorOS' own charger and
+    /// battery-anti-aging HALs also write that node, so it is touched only while Top speed is in use.
+    top_speed_active: bool,
     /// Spacing of the last two virtual refreshes, for the skin forecast.
     refresh_gap_ms: u64,
     last_refresh_ms: u64,
@@ -120,6 +123,7 @@ impl EngineCore {
             heat_step: None,
             charge_stopped: false,
             charge_vote: None,
+            top_speed_active: false,
             refresh_gap_ms: DEFAULT_SENSOR_POLL_MS,
             last_refresh_ms: 0,
             start_instant: Instant::now(),
@@ -293,6 +297,14 @@ impl EngineCore {
             self.charge_vote = v;
             self.devices.vote(charge::DEVICE, charge::VOTER, v);
         }
+        // Not under `force`: a profile switch doesn't clear this node, and never writing "off" unasked
+        // leaves it to ColorOS until the user picks Top speed.
+        let top_speed = self.scene.charge_policy().top_speed && self.scene.usb_online && !self.charge_stopped;
+        if top_speed != self.top_speed_active {
+            tlog_info!("smart_chg: {}", if top_speed { "boost" } else { "idle" });
+            charge::write_top_speed(top_speed);
+            self.top_speed_active = top_speed;
+        }
     }
 
     fn update_idle(&mut self, now_ms: u64) {
@@ -435,9 +447,9 @@ impl EngineCore {
             self.scene.cpu_nolimit_temp_mc, self.idle, self.idle_voted
         ));
         out.push_str(&format!(
-            "Charge: {:?} | held at limit: {} | vote {:?} | {} now {}\n",
+            "Charge: {:?} | held at limit: {} | vote {:?} | {} now {} | top_speed {:?}\n",
             self.scene.charge_policy(), self.charge_stopped, self.charge_vote,
-            charge::DEVICE, self.devices.current_target_for(charge::DEVICE)
+            charge::DEVICE, self.devices.current_target_for(charge::DEVICE), self.top_speed_active
         ));
         out.push_str(&format!(
             "VIRTUAL-SENSOR0: {:.3} C (poll {} ms) | full clocks: {} heat step {:?}\n",
