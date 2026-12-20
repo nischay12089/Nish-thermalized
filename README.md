@@ -1,4 +1,4 @@
-# Nish-thermalizer
+# Nish-thermalized
 
 A Rust replacement for the thermal stack of a Qualcomm phone running ColorOS 17.
 One daemon, installed as `android.hardware.thermal-service.qti`, takes over three stock programs:
