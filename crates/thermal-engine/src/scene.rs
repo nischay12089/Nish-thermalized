@@ -119,6 +119,11 @@ impl ColorOsSceneManager {
         }
     }
 
+    /// The app's charging controls from the loaded table.
+    pub fn charge_policy(&self) -> ChargePolicy {
+        self.scene.charge
+    }
+
     /// Polls hardware/ColorOS state and returns `Some((new_sconfig, new_power_mode))`
     /// whenever the active thermal profile needs to hot-switch.
     pub fn refresh(&mut self, force_initial: bool) -> Option<(SconfigId, PowerMode)> {
@@ -422,6 +427,14 @@ pub struct SceneConfig {
     idle: Variant,
     cold_charge: Option<(i32, i32)>, // (scene, battery temp below this, tenths of degC)
     rules: Vec<Rule>,
+    /// `"charge"`: the app's charging speed cap and stop-at-% limit, see `charge.rs`.
+    pub charge: ChargePolicy,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChargePolicy {
+    pub max_ua: Option<i64>,
+    pub limit_pct: Option<i32>,
 }
 
 impl SceneConfig {
@@ -464,6 +477,24 @@ impl SceneConfig {
                 _ => return Err("'force_sconfig' must be an integer 0..9999".into()),
             },
         };
+        let charge = match root.get("charge") {
+            None | Some(Value::Null) => ChargePolicy::default(),
+            Some(o) => {
+                let int = |k: &str, lo: i64, hi: i64| -> Result<Option<i64>, String> {
+                    match o.get(k) {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(v) => match v.as_i64() {
+                            Some(n) if (lo..=hi).contains(&n) => Ok(Some(n)),
+                            _ => Err(format!("charge: '{k}' must be an integer {lo}..{hi}")),
+                        },
+                    }
+                };
+                ChargePolicy {
+                    max_ua: int("max_ma", 500, 30_000)?.map(|ma| ma * 1000),
+                    limit_pct: int("limit", 50, 100)?.filter(|&p| p < 100).map(|p| p as i32),
+                }
+            }
+        };
         let mut rules = Vec::new();
         for (i, r) in root.get("scenes").and_then(Value::as_array).ok_or("missing 'scenes'")?.iter().enumerate() {
             let name = r.get("name").and_then(Value::as_str).unwrap_or("?");
@@ -480,7 +511,7 @@ impl SceneConfig {
             }
             rules.push(Rule { variant, exact, contains });
         }
-        Ok(Self { power_mode, force, idle, cold_charge, rules })
+        Ok(Self { power_mode, force, idle, cold_charge, rules, charge })
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -498,6 +529,7 @@ impl SceneConfig {
                 force: None,
                 idle: Variant { scene: 0, performance: Some(50), optimize: None, battery_saver: Some(500) },
                 cold_charge: None,
+                charge: ChargePolicy::default(),
                 rules: Vec::new(),
             }
         })
@@ -648,6 +680,17 @@ mod tests {
         assert_eq!((c.power_mode, c.force), (None, None));
         assert!(with(r#""power_mode":"turbo""#).is_err());
         assert!(with(r#""force_sconfig":-1"#).is_err());
+    }
+
+    #[test]
+    fn charge_fields_parse() {
+        let with = |extra: &str| SceneConfig::parse(&MINI.replacen('{', &format!("{{{extra},"), 1));
+        let c = with(r#""charge":{"max_ma":3800,"limit":80}"#).unwrap();
+        assert_eq!(c.charge, ChargePolicy { max_ua: Some(3_800_000), limit_pct: Some(80) });
+        assert_eq!(with(r#""charge":{"limit":100}"#).unwrap().charge, ChargePolicy::default()); // 100% = off
+        assert_eq!(SceneConfig::parse(MINI).unwrap().charge, ChargePolicy::default());
+        assert!(with(r#""charge":{"max_ma":100}"#).is_err());
+        assert!(with(r#""charge":{"limit":20}"#).is_err());
     }
 
     #[test]

@@ -5,6 +5,7 @@
 
 pub mod algo_monitor;
 pub mod algo_sic;
+pub mod charge;
 pub mod algo_ss;
 pub mod boost;
 pub mod client_server;
@@ -67,6 +68,9 @@ pub struct EngineCore {
     full_clocks: bool,
     heat: heat::Heat,
     heat_step: Option<usize>,
+    /// The app's charging controls: whether the stop-at-% limit holds charging, and the last "user" vote.
+    charge_stopped: bool,
+    charge_vote: Option<i64>,
     /// Spacing of the last two virtual refreshes, for the skin forecast.
     refresh_gap_ms: u64,
     last_refresh_ms: u64,
@@ -114,6 +118,8 @@ impl EngineCore {
             full_clocks: false,
             heat: heat::Heat::default(),
             heat_step: None,
+            charge_stopped: false,
+            charge_vote: None,
             refresh_gap_ms: DEFAULT_SENSOR_POLL_MS,
             last_refresh_ms: 0,
             start_instant: Instant::now(),
@@ -140,6 +146,7 @@ impl EngineCore {
         };
         Self::register_sensors(&mut self.sensors, &mut self.devices, &mut self.virtual_sensors, &prof);
         self.devices.clear_all_votes(Some("idle")); // idle votes outlive the switch: no unpause/repause flap
+        self.apply_charge_vote(true); // the clear dropped it
 
         let ThermalProfile { source_name, monitor_rules, ss_rules, sic_rules, .. } = prof;
         let (sensors, devices) = (&self.sensors, &self.devices);
@@ -259,6 +266,7 @@ impl EngineCore {
                     sic.recompute_headroom_bounds(self.scene.charger_temp_mc, self.scene.screen_on);
                 }
             }
+            self.apply_charge_vote(false);
             self.last_scene_check_ms = now_ms;
         }
         self.update_idle(now_ms); // Pending -> Idle needs no scene change
@@ -272,6 +280,19 @@ impl EngineCore {
         let (_, changed_temps) = self.sensors.read_aidl_temperatures(None);
         let (_, changed_cdevs) = self.devices.read_aidl_cooling_devices(None);
         (changed_temps, changed_cdevs)
+    }
+
+    fn apply_charge_vote(&mut self, force: bool) {
+        let cap = thermal_sysfs::read_int_file(std::path::Path::new("/sys/class/power_supply/battery/capacity"));
+        let was = self.charge_stopped;
+        let v = charge::vote(self.scene.charge_policy(), cap, self.scene.usb_online, &mut self.charge_stopped);
+        if was != self.charge_stopped {
+            tlog_info!("charge limit: charging {} at {:?}%", if self.charge_stopped { "held" } else { "resumed" }, cap);
+        }
+        if force || v != self.charge_vote {
+            self.charge_vote = v;
+            self.devices.vote(charge::DEVICE, charge::VOTER, v);
+        }
     }
 
     fn update_idle(&mut self, now_ms: u64) {
@@ -412,6 +433,11 @@ impl EngineCore {
             "Foreground: '{}' | ScreenOn: {} | UsbOnline: {} | cpu_nolimit_temp: {} | Idle: {:?} votes {:?}\n",
             self.scene.foreground_pkg, self.scene.screen_on, self.scene.usb_online,
             self.scene.cpu_nolimit_temp_mc, self.idle, self.idle_voted
+        ));
+        out.push_str(&format!(
+            "Charge: {:?} | held at limit: {} | vote {:?} | {} now {}\n",
+            self.scene.charge_policy(), self.charge_stopped, self.charge_vote,
+            charge::DEVICE, self.devices.current_target_for(charge::DEVICE)
         ));
         out.push_str(&format!(
             "VIRTUAL-SENSOR0: {:.3} C (poll {} ms) | full clocks: {} heat step {:?}\n",

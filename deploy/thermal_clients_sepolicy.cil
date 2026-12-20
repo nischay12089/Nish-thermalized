@@ -29,3 +29,9 @@
 ; (one denial per write, hence the dontaudit).
 (allow vendor_init_202404 vendor_sysfs_msm_perf (file (open write getattr setattr)))
 (dontaudit hal_urcc_default self (capability (dac_override)))
+
+; NishTools' Monitor tab (a priv-app, no root) reads CPU load from /proc/stat and the GPU's busy %, clocks and
+; temperature from kgsl. priv_app_202404 is the vendor-side name for priv_app and ColorOS' priv_app_36.
+(allow priv_app_202404 proc_stat_202404 (file (read open getattr)))
+(allow priv_app_202404 vendor_sysfs_kgsl (file (read open getattr)))
+(allow priv_app_202404 vendor_sysfs_kgsl_gpuclk (file (read open getattr)))
