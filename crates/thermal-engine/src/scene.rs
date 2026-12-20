@@ -435,7 +435,7 @@ pub struct SceneConfig {
 pub struct ChargePolicy {
     pub max_ua: Option<i64>,
     pub limit_pct: Option<i32>,
-    /// `"top_speed"`: ask the board's `smart_charge` driver for its boosted charge current, see `charge.rs`.
+    /// `"top_speed"`: charge by the No limits profile's SIC table, see `charge::TOP_SPEED_SCONFIG`.
     pub top_speed: bool,
 }
 

@@ -3,6 +3,7 @@
 //! profile's SIC loop still pulls the current lower when the phone is hot: the user can only slow charging.
 
 use crate::scene::ChargePolicy;
+use thermal_types::SicRule;
 
 pub const DEVICE: &str = "thermal_fcc_override";
 pub const VOTER: &str = "user";
@@ -11,23 +12,11 @@ pub const STOP_UA: i64 = 1_000;
 /// Charging resumes this many percent below the limit, so it doesn't stop and start at the line.
 pub const RESUME_GAP: i32 = 3;
 
-/// `top_speed`: the board's `smart_charge` driver (`/sys/class/xm_power/charger/smart_charge/`), SecurityCenter's
-/// `WIRED_TOP_SPEED_FAST`/"Side Road Charge" boost (`ChargeFeatureFragment`, `Q5.a.v()`). Independent of `DEVICE`
-/// above: this is not a cooling-device vote, it is the exact command SecurityCenter writes, bit 0 is the enable
-/// flag and bit 10 is always set in both states.
-/// shortcut: live-tested (both a weak cable and a real PD charger) and this write alone produced no measurable
-/// change in `current_now`/`wired_chg_curr`, and the file didn't even read back what was last written. Shipped
-/// anyway because it exactly matches stock SecurityCenter's own write and the driver's own `store()` rejects or
-/// ignores it rather than erroring, so it cannot make charging worse. Upgrade: find what SecurityCenter's native
-/// IMiCharge call does beyond this file write (the real control may be a binder call, not a sysfs write at all),
-/// see docs/HYPEROS_RE.md section 10 point 6.
-const SMART_CHG_PATH: &str = "/sys/class/xm_power/charger/smart_charge/smart_chg";
-const SMART_CHG_ON: &str = "1025";
-const SMART_CHG_OFF: &str = "1024";
-
-pub fn write_top_speed(enabled: bool) {
-    let _ = std::fs::write(SMART_CHG_PATH, if enabled { SMART_CHG_ON } else { SMART_CHG_OFF });
-}
+/// `top_speed`: charge by the stock No limits profile's battery-current (SIC) table, whatever profile is active.
+/// Its curve keeps 15.6 A up to 35 degC skin and 8 A to 41.3 degC (normal: 10.6 A from 31.8, 5 A from 39.8),
+/// and still cuts to 1 A at 44.5 degC. Not `smart_chg`: SecurityCenter's 1024|1 there is "Side Road Charge",
+/// i.e. bypass charging while gaming, which charges the battery less, not faster (docs/HYPEROS_RE.md section 10).
+pub const TOP_SPEED_SCONFIG: i32 = 6;
 
 /// The vote for the current state; `stopped` carries the limit's hysteresis between calls.
 pub fn vote(p: ChargePolicy, capacity: Option<i32>, usb_online: bool, stopped: &mut bool) -> Option<i64> {
@@ -44,9 +33,45 @@ pub fn vote(p: ChargePolicy, capacity: Option<i32>, usb_online: bool, stopped: &
     if *stopped { Some(STOP_UA) } else { p.max_ua }
 }
 
+/// Top speed: swap `active`'s charge-current rules for `top`'s. Returns false and changes nothing when the
+/// active profile has none (charging there is already uncapped by SIC: adding one would slow it) or when a
+/// replacement's sensor isn't registered (the rule would be dropped, leaving the battery with no heat cap).
+pub fn swap_fcc_rules(active: &mut Vec<SicRule>, top: Vec<SicRule>, has_sensor: impl Fn(&str) -> bool) -> bool {
+    let fcc = |r: &SicRule| r.devices.iter().any(|d| d == DEVICE);
+    let top: Vec<SicRule> = top.into_iter().filter(|r| fcc(r)).collect();
+    if !active.iter().any(fcc) || top.is_empty() || !top.iter().all(|r| has_sensor(&r.sensor)) {
+        return false;
+    }
+    active.retain(|r| !fcc(r));
+    active.extend(top);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rule(name: &str, sensor: &str, dev: &str) -> SicRule {
+        let v = Vec::new;
+        SicRule { name: name.into(), sensor: sensor.into(), devices: vec![dev.into()], polling_ms: 1000,
+            proportion: 0, trig: v(), clr: v(), target_temps: Vec::new(), ks: Vec::new(), ki: Vec::new(),
+            kc: Vec::new(), max_ma: v(), min_ma: v(), reverse: false }
+    }
+
+    #[test]
+    fn top_speed_swap() {
+        let names = |r: &Vec<SicRule>| r.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+        let top = || vec![rule("NL-BAT", "VS0", DEVICE), rule("NL-CPU", "VS0", "cpu7")];
+        let mut a = vec![rule("BAT", "VS0", DEVICE), rule("CPU", "VS0", "cpu7")];
+        assert!(swap_fcc_rules(&mut a, top(), |_| true));
+        assert_eq!(names(&a), ["CPU", "NL-BAT"]); // CPU rule stays the profile's own
+        let mut a = vec![rule("CPU", "VS0", "cpu7")]; // no battery rule: stays uncapped
+        assert!(!swap_fcc_rules(&mut a, top(), |_| true));
+        assert_eq!(names(&a), ["CPU"]);
+        let mut a = vec![rule("BAT", "VS0", DEVICE)]; // replacement's sensor missing: keep the cap
+        assert!(!swap_fcc_rules(&mut a, top(), |s| s != "VS0"));
+        assert_eq!(names(&a), ["BAT"]);
+    }
 
     #[test]
     fn caps_and_limit() {

@@ -20,7 +20,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use thermal_config::ConfigRepository;
-use thermal_ffi::tlog_info;
+use thermal_ffi::{tlog_info, tlog_warn};
 use thermal_sysfs::{DeviceManager, SensorManager};
 use thermal_types::{
     CoolingDevice, CoolingType, SconfigId, Temperature, TemperatureThreshold, TemperatureType,
@@ -71,9 +71,10 @@ pub struct EngineCore {
     /// The app's charging controls: whether the stop-at-% limit holds charging, and the last "user" vote.
     charge_stopped: bool,
     charge_vote: Option<i64>,
-    /// Whether we last wrote `smart_chg` on (`charge.rs::write_top_speed`). ColorOS' own charger and
-    /// battery-anti-aging HALs also write that node, so it is touched only while Top speed is in use.
-    top_speed_active: bool,
+    /// Top speed was on at the last profile load (the scene check reloads when it changes).
+    sic_top_speed: bool,
+    /// The charge-current rule actually came from the No limits profile (`charge::swap_fcc_rules`).
+    sic_top_speed_used: bool,
     /// Spacing of the last two virtual refreshes, for the skin forecast.
     refresh_gap_ms: u64,
     last_refresh_ms: u64,
@@ -123,7 +124,8 @@ impl EngineCore {
             heat_step: None,
             charge_stopped: false,
             charge_vote: None,
-            top_speed_active: false,
+            sic_top_speed: false,
+            sic_top_speed_used: false,
             refresh_gap_ms: DEFAULT_SENSOR_POLL_MS,
             last_refresh_ms: 0,
             start_instant: Instant::now(),
@@ -152,7 +154,20 @@ impl EngineCore {
         self.devices.clear_all_votes(Some("idle")); // idle votes outlive the switch: no unpause/repause flap
         self.apply_charge_vote(true); // the clear dropped it
 
-        let ThermalProfile { source_name, monitor_rules, ss_rules, sic_rules, .. } = prof;
+        let ThermalProfile { source_name, monitor_rules, ss_rules, mut sic_rules, .. } = prof;
+        let top_speed = self.scene.charge_policy().top_speed;
+        self.sic_top_speed = top_speed; // what was asked for, so the scene check doesn't reload every pass
+        self.sic_top_speed_used = false;
+        if top_speed {
+            match self.repo.load_profile_for_sconfig(charge::TOP_SPEED_SCONFIG) {
+                Some(p) => {
+                    let sensors = &self.sensors;
+                    self.sic_top_speed_used = charge::swap_fcc_rules(&mut sic_rules, p.sic_rules, |s| sensors.has_sensor(s));
+                    tlog_info!("top speed: {} charge table", if self.sic_top_speed_used { p.source_name.as_str() } else { "keeping this profile's" });
+                }
+                None => tlog_warn!("top speed: no sconfig {} profile, keeping this one's charge table", charge::TOP_SPEED_SCONFIG),
+            }
+        }
         let (sensors, devices) = (&self.sensors, &self.devices);
         let full_clocks = self.scene.full_clocks();
         let usable = |sensor: &str, devs: &[String]| {
@@ -260,8 +275,11 @@ impl EngineCore {
             if let Some((sc, _)) = switched {
                 self.devices.set_screen_on(self.scene.screen_on);
                 self.apply_sconfig_switch(sc, now_ms);
-            } else if self.scene.full_clocks() != self.full_clocks {
+            } else if self.scene.full_clocks() != self.full_clocks
+                || self.scene.charge_policy().top_speed != self.sic_top_speed
+            {
                 // Screen or power mode changed without a new sconfig: reload it to add or drop its CPU/GPU rules.
+                // Top speed toggled: reload it to swap the charge (SIC) table.
                 self.devices.set_screen_on(self.scene.screen_on);
                 self.apply_sconfig_switch(self.scene.active_sconfig, now_ms);
             } else if self.scene.charger_temp_mc != prev_chg || self.scene.screen_on != prev_screen {
@@ -296,14 +314,6 @@ impl EngineCore {
         if force || v != self.charge_vote {
             self.charge_vote = v;
             self.devices.vote(charge::DEVICE, charge::VOTER, v);
-        }
-        // Not under `force`: a profile switch doesn't clear this node, and never writing "off" unasked
-        // leaves it to ColorOS until the user picks Top speed.
-        let top_speed = self.scene.charge_policy().top_speed && self.scene.usb_online && !self.charge_stopped;
-        if top_speed != self.top_speed_active {
-            tlog_info!("smart_chg: {}", if top_speed { "boost" } else { "idle" });
-            charge::write_top_speed(top_speed);
-            self.top_speed_active = top_speed;
         }
     }
 
@@ -447,9 +457,9 @@ impl EngineCore {
             self.scene.cpu_nolimit_temp_mc, self.idle, self.idle_voted
         ));
         out.push_str(&format!(
-            "Charge: {:?} | held at limit: {} | vote {:?} | {} now {} | top_speed {:?}\n",
+            "Charge: {:?} | held at limit: {} | vote {:?} | {} now {} | top speed table: {}\n",
             self.scene.charge_policy(), self.charge_stopped, self.charge_vote,
-            charge::DEVICE, self.devices.current_target_for(charge::DEVICE), self.top_speed_active
+            charge::DEVICE, self.devices.current_target_for(charge::DEVICE), self.sic_top_speed_used
         ));
         out.push_str(&format!(
             "VIRTUAL-SENSOR0: {:.3} C (poll {} ms) | full clocks: {} heat step {:?}\n",

@@ -391,3 +391,22 @@ Xiaomi hardware.
    write from `adb shell` does not satisfy. Not resolved. `smart_fv` and `smart_ichg` were never written, only
    read, through every test above; the device was left at `smart_chg=0`/`smart_ichg=0`/`smart_fv=0`, its
    resting state throughout this session.
+
+7. **Correction (2026-12-21): `smart_chg` is the wrong lever for "top speed".** SecurityCenter's `1024 | enabled`
+   write belongs to **"Side Road Charge"** (`key_security_side_road_charge_state`, gated by
+   `persist.vendor.smart.bypass.plus`). "Side road" is 旁路, i.e. **bypass charging**: while gaming the adapter
+   feeds the system and the battery charges less, which is why no write ever raised `current_now`. The daemon no
+   longer writes `smart_chg` at all. `IMiCharge`'s service (`vendor.xiaomi.hardware.micharge-service`, running on
+   this ROM) also lists `fuelgauge/strategy_fg/fast_charge`, but that node is read-only (`0440`) and reads `1`: a
+   "fast charging active" status, not a switch. With the battery authenticated (`authentic=1`,
+   `batt_power_match=1`) and a 90 W PD PPS adapter, the charge pump already runs at ~17 V (div4); measured
+   2026-12-21 at 70%: "15 W" held 3.6 A, "33 W" peaked at 4.85 A before the battery's own taper took over.
+   So NishTools' Top speed now swaps in the stock No limits profile's `SIC-BAT` table while charging (full
+   15.6 A to 35 degC skin and 8 A to 41.3 degC, versus 10.6 A from 31.8 degC and 5 A from 39.8 degC in normal;
+   both still cut to 1-2 A from 44.5 degC). That is the "nolimits charges faster" effect from section 9, made
+   available without leaving the active CPU/GPU profile. Only the rule driving `thermal_fcc_override` is swapped
+   (`charge::swap_fcc_rules`): profiles with no battery SIC rule (camera, 4k, navigation, highfps, huanji) keep
+   charging uncapped by SIC, and the swap is skipped if `VIRTUAL-SENSOR0` isn't registered. Side effect:
+   tgame's deliberate 3 A charge cap is lifted too, so gaming while charging runs warmer (still 1 A at 44.5 degC).
+   Battery current only rises where SIC is the limit: below ~50% and with skin at ~32-41 degC; above that the
+   battery's own taper dominates (section 9 measurement at 70%).
