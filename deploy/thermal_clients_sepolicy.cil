@@ -17,7 +17,7 @@
 (allow hal_touchfeature_xiaomi_server priv_app_202404 (binder (call transfer)))
 (allow hal_touchfeature_xiaomi_server priv_app_202404 (fd (use)))
 
-; The daemon reads PifManager's /data/user_de/0/com.android.pifmanager/files/scene.json. Stock policy
+; The daemon reads PifManager's /data/user_de/0/com.android.nishtools/files/scene.json. Stock policy
 ; already lets mi_thermald (an mlstrustedsubject) search system_data_file (/data/user_de/0) and read
 ; privapp_data_file, but not search /data/user_de itself.
 (allow mi_thermald system_userdir_file_202404 (dir (search)))
