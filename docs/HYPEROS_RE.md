@@ -228,7 +228,7 @@ All verified in code, none ported, none measured:
 ## 7. What changed in the port
 
 `crates/thermal-engine/src/scene.rs` (rules and package lists now come from `/vendor/etc/scene.json`, default `deploy/scene.json`,
-re-read on mtime change, built-in fallback; see the README). Host tests: `cargo test --workspace` passes
+re-read on mtime change, built-in fallback; see REFERENCE.md). Host tests: `cargo test --workspace` passes
 (19 engine tests: 5 scene tests that cite the `setting.xml` rows plus 4 for the loader, fallback and a malformed file).
 
 | Situation | Before | After |

@@ -412,7 +412,7 @@ struct Rule {
     contains: Vec<String>,
 }
 
-/// The foreground-package classifier loaded from `scene.json` (schema in README.md).
+/// The foreground-package classifier loaded from `scene.json` (schema in docs/REFERENCE.md).
 pub struct SceneConfig {
     /// `"power_mode"`: the app's Balanced / Performance / Battery profile, replacing ColorOS detection.
     pub power_mode: Option<PowerMode>,

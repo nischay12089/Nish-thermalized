@@ -38,7 +38,7 @@ Scene rules now follow HyperOS' own PowerKeeper table (see [HYPEROS_RE.md](HYPER
 performance-mode collapsing, and Game Turbo's tgame switch, fixed on. The substring rules remain as a fallback.
 
 The package lists and scene ids are data: `/vendor/etc/scene.json` (default `deploy/scene.json`, compiled in as the fallback). It is re-read when its
-mtime changes, a broken file is logged and ignored. Schema and editing notes are in the README section "scene.json".
+mtime changes, a broken file is logged and ignored. Schema and editing notes are in [REFERENCE.md](REFERENCE.md#scenejson-foreground-app---sconfig).
 
 Limits: a game missing from both lists falls to the idle
 profile. ColorOS' own scene engine (`horae`) is not read; its decisions are not exposed on any interface I found.
@@ -60,7 +60,7 @@ name them are skipped (the port logs `monitor active/parsed` counts per profile)
 | `thermal_max_brightness` | `thermal_message/thermal_max_brightness` | present, rw, 0 | no reader found (see §6) |
 
 Sensors: the 77 thermal zones are read through `thermal-sysfs`; the 7-zone virtual sensor and its weights are in
-the [README](../README.md#sensor-detection). Board temperature comes from `thermal_message/board_sensor_temp`,
+[REFERENCE.md](REFERENCE.md#sensor-detection). Board temperature comes from `thermal_message/board_sensor_temp`,
 which ColorOS libraries also read (`libcameraopt`, `libmicamera_hal_core`, `libcamlog`, `displayfeature`,
 `libqcodec2_*filter`, `com.qualcomm.mcx.policy.mfl`).
 
