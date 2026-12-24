@@ -179,13 +179,17 @@ impl ColorOsSceneManager {
         let desired_sc = if let Some((ovr, _)) = self.external_override {
             ovr
         } else {
+            // Only the cold-charge row (screen off, plugged in) uses the battery temperature.
+            let battery_dc = (!self.screen_on && self.usb_online)
+                .then(|| read_int_file(Path::new("/sys/class/power_supply/battery/temp")))
+                .flatten();
             let auto = self.scene.classify(
                 &self.foreground_pkg,
                 new_pm,
                 self.usb_online,
                 self.screen_on,
                 GAME_OPTIMIZE,
-                read_int_file(Path::new("/sys/class/power_supply/battery/temp")),
+                battery_dc,
             );
             pick_forced(self.scene.force, auto, self.usb_online, self.screen_on)
         };
@@ -298,20 +302,12 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Reads the top foreground package from `/dev/cpuset/top-app/cgroup.procs`.
+/// Reads the top foreground package from `/dev/cpuset/top-app/cgroup.procs`, newest pid first, reading
+/// `/proc` only until the focused app is found. (`/proc/oplus_power/top_process` is no fallback: SELinux
+/// denies this domain the search.)
 fn detect_foreground_package() -> String {
-    // 1. /dev/cpuset/top-app/cgroup.procs: the focused app is its app-uid process at oom_score_adj 0.
-    if let Ok(procs) = fs::read_to_string("/dev/cpuset/top-app/cgroup.procs") {
-        let top: Vec<TopProc> = procs.lines().filter_map(|pid| read_top_proc(pid.trim())).collect();
-        let pkg = pick_foreground(&top);
-        if !pkg.is_empty() {
-            return pkg;
-        }
-    }
-
-    // ColorOS' /proc/oplus_power/top_process would be the fallback, but the mi_thermald domain may not
-    // search /proc/oplus_power: every try was an SELinux denial (36 in the first minute after boot).
-    String::new()
+    let procs = fs::read_to_string("/dev/cpuset/top-app/cgroup.procs").unwrap_or_default();
+    pick_foreground(procs.lines().rev().filter_map(|pid| read_top_proc(pid.trim())))
 }
 
 /// One `top-app` process: `(uid, oom_score_adj, first cmdline argument)`.
@@ -319,13 +315,12 @@ type TopProc = (u32, i32, String);
 
 /// `top-app` also holds the app's isolated WebView/sandbox processes (uid 99000..99999, adj 1), the keyboard
 /// (adj 100) and system processes. The focused app is the installed-app process (uid 10000..19999 of any user)
-/// at adj 0; the newest pid wins a tie.
-fn pick_foreground(procs: &[TopProc]) -> String {
+/// at adj 0; `procs` comes newest pid first, so the newest wins a tie.
+fn pick_foreground(procs: impl IntoIterator<Item = TopProc>) -> String {
     procs
-        .iter()
-        .rev()
+        .into_iter()
         .find(|(uid, adj, name)| (10000..=19999).contains(&(uid % 100000)) && *adj == 0 && is_app_package(name))
-        .map(|(_, _, name)| name.clone())
+        .map(|(_, _, name)| name)
         .unwrap_or_default()
 }
 
@@ -768,12 +763,12 @@ mod tests {
             p(10311, 100, "com.google.android.inputmethod.latin"),
             p(99048, 1, "com.google.android.webview:sandboxed_process0:org.chromium.content.app"),
         ];
-        assert_eq!(pick_foreground(&top), "skynet.cputhrottlingtest");
+        assert_eq!(pick_foreground(top.into_iter().rev()), "skynet.cputhrottlingtest");
         // Isolated uid at adj 0 is still not an app; another user's app (uid 1010448) counts.
-        assert_eq!(pick_foreground(&[p(99001, 0, "com.example.sandbox:isolated")]), "");
-        assert_eq!(pick_foreground(&[p(1010448, 0, "com.pubg.imobile")]), "com.pubg.imobile");
+        assert_eq!(pick_foreground([p(99001, 0, "com.example.sandbox:isolated")]), "");
+        assert_eq!(pick_foreground([p(1010448, 0, "com.pubg.imobile")]), "com.pubg.imobile");
         // Launcher at adj 0 is skipped by name, nothing else focused.
-        assert_eq!(pick_foreground(&[p(10120, 0, "com.oplus.launcher")]), "");
+        assert_eq!(pick_foreground([p(10120, 0, "com.oplus.launcher")]), "");
     }
 
     #[test]

@@ -305,9 +305,13 @@ impl EngineCore {
     }
 
     fn apply_charge_vote(&mut self, force: bool) {
-        let cap = thermal_sysfs::read_int_file(std::path::Path::new("/sys/class/power_supply/battery/capacity"));
+        let policy = self.scene.charge_policy();
+        // Only the stop-at-% limit needs the level; without one it is not read.
+        let cap = policy.limit_pct.and_then(|_| {
+            thermal_sysfs::read_int_file(std::path::Path::new("/sys/class/power_supply/battery/capacity"))
+        });
         let was = self.charge_stopped;
-        let v = charge::vote(self.scene.charge_policy(), cap, self.scene.usb_online, &mut self.charge_stopped);
+        let v = charge::vote(policy, cap, self.scene.usb_online, &mut self.charge_stopped);
         if was != self.charge_stopped {
             tlog_info!("charge limit: charging {} at {:?}%", if self.charge_stopped { "held" } else { "resumed" }, cap);
         }
