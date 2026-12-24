@@ -250,6 +250,7 @@ pub mod linux {
     use std::ffi::{c_char, c_int, c_uint, c_void};
 
     pub const CLOCK_MONOTONIC: c_int = 1;
+    pub const CLOCK_BOOTTIME: c_int = 7;
     pub const TFD_NONBLOCK: c_int = 0o4000;
     pub const TFD_CLOEXEC: c_int = 0o2000000;
 
@@ -350,6 +351,7 @@ pub mod linux {
         pub fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
         pub fn close(fd: c_int) -> c_int;
         pub fn getpid() -> c_int;
+        pub fn clock_gettime(clockid: c_int, tp: *mut timespec) -> c_int;
     }
 }
 
@@ -375,6 +377,22 @@ pub fn log_msg(prio: c_int, msg: &str) {
             _ => "DEBUG",
         };
         eprintln!("[thermal_hal/{lvl}] {msg}");
+    }
+}
+
+/// Milliseconds since boot including suspend (`CLOCK_BOOTTIME`); `Instant` stops while the phone sleeps.
+pub fn boottime_ms() -> u64 {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        let mut ts = linux::timespec::default();
+        // SAFETY: `ts` is a valid timespec and CLOCK_BOOTTIME exists on every Linux since 2.6.39.
+        unsafe { linux::clock_gettime(linux::CLOCK_BOOTTIME, &mut ts) };
+        ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
     }
 }
 

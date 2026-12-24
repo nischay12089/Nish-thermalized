@@ -1,12 +1,13 @@
 //! Screen-off / night idle mode (a port extension; mi_thermald has none, see docs/MI_THERMALD_MAPPING.md).
 //!
 //! `Active -> Pending(since) -> Idle` once the screen has been off and the charger unplugged for
-//! `ENTER_DELAY_MS` of awake time; screen on or charger in returns to `Active` at once. While idle the
+//! `ENTER_DELAY_MS` of real time; screen on or charger in returns to `Active` at once. While idle the
 //! loop polls no faster than `POLL_FLOOR_MS` (unless the skin is at `HOT_MC`) and `VOTES` are voted as
 //! voter `"idle"`: the usual arbitration (min for CPU caps, max for cooling states) means an idle vote
 //! can only tighten a limit, so thermal protection from the profile always still applies.
 
-/// Awake (CLOCK_MONOTONIC) time with the screen off and unplugged before idle starts.
+/// Real time (CLOCK_BOOTTIME) with the screen off and unplugged before idle starts. Counting awake time
+/// instead started it about 10 minutes late, with every wake until then running uncapped.
 pub const ENTER_DELAY_MS: u64 = 60_000;
 /// Shortest wait while idle; rules and the scene poll run late, screen-on and charger arrive by inotify.
 pub const POLL_FLOOR_MS: u64 = 15_000;
@@ -39,14 +40,6 @@ impl IdleState {
             s => s,
         }
     }
-
-    /// When a `Pending` state turns into `Idle`, for the loop's deadline list.
-    pub fn deadline_ms(self, enter_delay_ms: u64) -> Option<u64> {
-        match self {
-            Self::Pending(since) => Some(since + enter_delay_ms),
-            _ => None,
-        }
-    }
 }
 
 /// `value` snapped down to the highest level at or below it (levels descending); below the lowest
@@ -69,7 +62,6 @@ mod tests {
         let d = 60_000;
         let mut s = IdleState::Active.next(false, false, 1_000, d);
         assert_eq!(s, IdleState::Pending(1_000));
-        assert_eq!(s.deadline_ms(d), Some(61_000));
         s = s.next(false, false, 60_999, d);
         assert_eq!(s, IdleState::Pending(1_000));
         s = s.next(false, false, 61_000, d);

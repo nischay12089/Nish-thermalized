@@ -20,7 +20,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use thermal_config::ConfigRepository;
-use thermal_ffi::{tlog_info, tlog_warn};
+use thermal_ffi::{boottime_ms, tlog_info, tlog_warn};
 use thermal_sysfs::{DeviceManager, SensorManager};
 use thermal_types::{
     CoolingDevice, CoolingType, SconfigId, Temperature, TemperatureThreshold, TemperatureType,
@@ -271,7 +271,7 @@ impl EngineCore {
         if force_scene_check || now_ms.saturating_sub(self.last_scene_check_ms) >= SCENE_CHECK_MS {
             let (prev_chg, prev_screen) = (self.scene.charger_temp_mc, self.scene.screen_on);
             let switched = self.scene.refresh(false);
-            self.update_idle(now_ms);
+            self.update_idle();
             if let Some((sc, _)) = switched {
                 self.devices.set_screen_on(self.scene.screen_on);
                 self.apply_sconfig_switch(sc, now_ms);
@@ -291,7 +291,7 @@ impl EngineCore {
             self.apply_charge_vote(false);
             self.last_scene_check_ms = now_ms;
         }
-        self.update_idle(now_ms); // Pending -> Idle needs no scene change
+        self.update_idle(); // Pending -> Idle needs no scene change
 
         self.boost.check_expired(now_ms, &mut self.devices);
         self.evaluate_due(now_ms, false);
@@ -317,8 +317,8 @@ impl EngineCore {
         }
     }
 
-    fn update_idle(&mut self, now_ms: u64) {
-        let next = self.idle.next(self.scene.screen_on, self.scene.usb_online, now_ms, idle::ENTER_DELAY_MS);
+    fn update_idle(&mut self) {
+        let next = self.idle.next(self.scene.screen_on, self.scene.usb_online, boottime_ms(), idle::ENTER_DELAY_MS);
         if (next == IdleState::Idle) != (self.idle == IdleState::Idle) {
             tlog_info!("idle mode {}", if next == IdleState::Idle { "on" } else { "off" });
             self.idle = next;
@@ -381,7 +381,6 @@ impl EngineCore {
             .chain(self.ss_rules.iter().map(|s| s.next_due_ms))
             .chain(self.sic_rules.iter().map(|s| s.next_due_ms))
             .chain([self.next_virtual_refresh_ms, self.last_scene_check_ms + SCENE_CHECK_MS])
-            .chain(self.idle.deadline_ms(idle::ENTER_DELAY_MS))
             .min()
             .unwrap_or(now + MAX_WAKE_MS);
         // Idle: rules and the scene poll just run late; screen-on and charger arrive by inotify.

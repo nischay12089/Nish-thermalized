@@ -39,7 +39,7 @@ Port additions (not in mi_thermald), 2026-12-19:
 
 - **No foreground scan with the screen off** (`scene.rs` `refresh`). The result was ignored then, and the scan hit an SELinux
   denial on `/proc/oplus_power` every 2 s (~1300 audit lines per 41 min, measured).
-- **Idle mode** (`crates/thermal-engine/src/idle.rs`): screen off and unplugged for 60 s of awake time. The loop then waits at
+- **Idle mode** (`crates/thermal-engine/src/idle.rs`): screen off and unplugged for 60 s of real time (CLOCK_BOOTTIME). The loop then waits at
   least 15 s between passes (normal polling again from 39 degC skin) and votes, as voter `idle`: cpu2-7 paused through
   their `pause-cpuN` cooling devices (little cluster only), cpu0 capped at 1.52 GHz, the big clusters capped as a backup.
   Votes go through the normal arbitration, so they only ever tighten a profile limit. They are re-applied after every profile switch
