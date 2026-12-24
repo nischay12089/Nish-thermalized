@@ -238,11 +238,7 @@ impl SensorManager {
             if virt.weight_sum == 0 {
                 continue;
             }
-            let mut temp = (acc / virt.weight_sum) as i32 + virt.compensation_mc + comp;
-            if virt.name == SKIN_SENSOR {
-                let shells: Vec<Option<i32>> = HORAE_SHELL_ZONES.iter().map(|z| self.read_physical_raw(z)).collect();
-                temp = skin_with_shell(temp, &shells);
-            }
+            let temp = (acc / virt.weight_sum) as i32 + virt.compensation_mc + comp;
             let h = self.history.entry(virt.name.clone()).or_default();
             let retries = self.glitch_retries.entry(virt.name.clone()).or_default();
             if is_glitch(temp, h.last_mc, *retries) {
@@ -442,15 +438,9 @@ fn is_glitch(temp_mc: i32, last_mc: i32, retries: u8) -> bool {
 /// mi_thermald's skin estimate, which every profile's rules use.
 const SKIN_SENSOR: &str = "VIRTUAL-SENSOR0";
 /// ColorOS `horae` writes its shell temperature to `/proc/shell-temp`; the `horae_shell_temp` module
-/// mirrors it in these zones (the input of `oplus_ipa_thermal`). Readable as `sysfs_thermal`.
+/// mirrors it in these zones. Reported only, never used by the rules: on this phone all three are one value
+/// that follows `batt_therm`, 5 degC above the skin formula while fast charging (it held 90 W to 5 A).
 const HORAE_SHELL_ZONES: [&str; 3] = ["shell_front", "shell_frame", "shell_back"];
-
-/// The skin the rules see: the hotter of mi_thermald's formula and horae's shell temperature, so the
-/// port never throttles less than either model. Shell readings outside 0..100 degC (horae not running,
-/// zone missing) are ignored.
-pub fn skin_with_shell(formula_mc: i32, shells_mc: &[Option<i32>]) -> i32 {
-    shells_mc.iter().flatten().copied().filter(|t| (1..100_000).contains(t)).fold(formula_mc, i32::max)
-}
 
 /// Stock `android.hardware.thermal-service.qti` table for SoC id 655 (`g_soc_therm_map`) plus the
 /// common battery / vbat / socd entries every non-automotive target gets. Temperatures in °C.
@@ -504,7 +494,7 @@ fn build_hal_sensor_table() -> Vec<HalSensorEntry> {
 
 #[cfg(test)]
 mod skin_tests {
-    use super::{forecast_c, is_glitch, skin_with_shell, SensorSample};
+    use super::{forecast_c, is_glitch, SensorSample};
 
     #[test]
     fn forecast_uses_the_real_sample_spacing() {
@@ -522,14 +512,5 @@ mod skin_tests {
         assert!(!is_glitch(48_000, 37_000, 3));
         assert!(!is_glitch(47_000, 37_000, 0)); // exactly 10 degC is not a glitch
         assert!(!is_glitch(48_000, 0, 0)); // first sample
-    }
-
-    #[test]
-    fn skin_is_the_hotter_valid_reading() {
-        assert_eq!(skin_with_shell(35_000, &[Some(36_700), Some(36_800), None]), 36_800);
-        assert_eq!(skin_with_shell(41_000, &[Some(36_700)]), 41_000);
-        // horae absent or bogus: the formula alone
-        assert_eq!(skin_with_shell(35_000, &[None, Some(0), Some(-273_000), Some(150_000)]), 35_000);
-        assert_eq!(skin_with_shell(35_000, &[]), 35_000);
     }
 }

@@ -36,7 +36,7 @@ and sensor mapping is read at start-up from the device's own `thermal-*.conf` fi
   lowest. Writes happen only on change. Includes `cpu_limits`, hotplug, screen-state encoding for the charging
   devices, boost (`thermal_message/boost`) and dynamic TTJ (`thermal_message/dynamic_tj`).
 - **Virtual sensors.** Weighted sums with compensation. The polling period is itself a device that
-  `[MONITOR-SENSOR0]` rules vote on. The skin sensor is the hotter of that formula and ColorOS horae's shell temperature.
+  `[MONITOR-SENSOR0]` rules vote on. ColorOS horae's shell temperature is reported as a separate sensor only.
 - **Screen-off idle.** Screen off and unplugged for 60 s: the loop polls at most every 15 s (normal again from 39 degC skin),
   cpu2-7 are paused (little cluster only) and cpu0 is capped; screen on or charger in undoes it at once (inotify).
 

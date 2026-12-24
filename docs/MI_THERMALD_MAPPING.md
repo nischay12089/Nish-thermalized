@@ -60,9 +60,10 @@ rides on the same pass.
 
 ColorOS' `horae` daemon writes its shell temperature to `/proc/shell-temp`; the `horae_shell_temp` module mirrors it in
 zones `shell_front`, `shell_frame`, `shell_back` (the input of `oplus_ipa_thermal`). The rules' skin sensor
-`VIRTUAL-SENSOR0` is now the hotter of mi_thermald's formula and that shell temperature (`sensors.rs` `skin_with_shell`;
-readings outside 0..100 degC are ignored), so the port never throttles less than either model. Android also gets it as an extra
-SKIN sensor `shell` without thresholds. Limit: if horae stops, the zones keep its last value.
+`VIRTUAL-SENSOR0` is mi_thermald's formula alone again. From 2026-12-19 to 2026-12-24 it was the hotter of the formula and
+that shell temperature, which broke fast charging: all three horae zones are one value that follows `batt_therm`, and while
+charging it read 39.9 degC against the formula's 35.4, so the charge PID held a 90 W charger to 5 A (9-9.9 A without it, same
+battery level). Horae's value is still reported to Android as the `shell` sensor.
 
 ## URCC (Oplus resource controller)
 
