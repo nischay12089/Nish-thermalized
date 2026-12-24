@@ -143,10 +143,6 @@ impl DeviceManager {
         }
     }
 
-    pub fn device(&self, name: &str) -> Option<&Device> {
-        self.devs.get(name)
-    }
-
     /// `device_init_v2`: each virtual sensor owns a polling-period device (default 1000 ms,
     /// `select_higher`) that `monitor` rules such as `[MONITOR-SENSOR0]` vote on.
     pub fn ensure_polling_device(&mut self, sensor: &str) {
@@ -293,10 +289,6 @@ impl DeviceManager {
                     level = level.clamp(0, *m);
                 }
                 let _ = fs::write(path, level.to_string());
-                if name == "dynamic_ttj" {
-                    // The node's inotify event is the primary trigger; apply directly as well.
-                    self.apply_dynamic_ttj_deferred(level as i32);
-                }
             }
             Actuator::CpuLimits => {
                 let _ = fs::write(CPU_LIMITS, format!("{name} {level}"));
@@ -307,8 +299,6 @@ impl DeviceManager {
             Actuator::Memory => {}
         }
     }
-
-    fn apply_dynamic_ttj_deferred(&self, _raw: i32) {}
 
     /// `dynamic_ttj_monitor_thread`: `raw = gpu_degC * 1000 + cpu_degC`; 0 restores each zone's default trip.
     pub fn apply_dynamic_ttj(&mut self, raw_val: i32) {
@@ -350,7 +340,7 @@ impl DeviceManager {
             if prev.is_some_and(|p| p != val) {
                 changed.push(cd.clone());
             }
-            if filter_type.map_or(true, |ft| ft == ctype) {
+            if filter_type.is_none_or(|ft| ft == ctype) {
                 out.push(cd);
             }
         }

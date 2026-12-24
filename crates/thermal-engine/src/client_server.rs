@@ -26,10 +26,6 @@ const CONFIG_FRAME: i32 = 8;
 const MAX_CONFIG_SET: i32 = 128;
 const BW_LIMIT_BIT: i32 = 0x8000;
 const MAX_CAMERA_BW_INSTANCE: i32 = 15;
-const MAX_LISTENERS: usize = 20;
-const MAX_LOG_LISTENERS: usize = 3;
-/// Clients that get their current level the moment they connect to `thermal-send-client`.
-const NOTIFY_ON_CONNECT: [&str; 2] = ["camera", "camcorder"];
 
 /// The two sockets that carry requests; the others only push events or hold subscribers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -185,6 +181,7 @@ impl ClientServer {
     }
 
     /// Claims a bandwidth client name; a second concurrent connection is refused.
+    #[cfg(any(unix, test))]
     fn claim(&self, name: &str) -> bool {
         self.connected.lock().map(|mut c| c.insert(name.to_string())).unwrap_or(false)
     }
@@ -213,6 +210,11 @@ mod unix_server {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::Arc;
     use std::thread;
+
+    const MAX_LISTENERS: usize = 20;
+    const MAX_LOG_LISTENERS: usize = 3;
+    /// Clients that get their current level the moment they connect to `thermal-send-client`.
+    const NOTIFY_ON_CONNECT: [&str; 2] = ["camera", "camcorder"];
 
     extern "C" {
         fn listen(fd: i32, backlog: i32) -> i32;

@@ -12,7 +12,6 @@ pub struct SicState {
     pub sic_max_ma: Vec<i32>,
     pub sic_min_ma: Vec<i32>,
     pub output_ua: i64,
-    pub last_idx: Option<usize>,
     pub next_due_ms: u64,
 }
 
@@ -30,7 +29,6 @@ impl SicState {
             thresh_state: vec![false; n],
             output_ua: def_ua,
             rule,
-            last_idx: None,
             next_due_ms: now_ms,
         };
         st.recompute_headroom_bounds(charger_temp_mc, screen_on);
@@ -99,7 +97,6 @@ impl SicState {
             self.rule.reverse,
             &mut self.thresh_state,
         );
-        self.last_idx = idx;
 
         for (d_idx, dev) in self.rule.devices.iter().enumerate() {
             match (usb_online, idx) {

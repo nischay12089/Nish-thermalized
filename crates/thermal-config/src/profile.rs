@@ -47,7 +47,7 @@ fn flush(name: &str, kv: &Section, out: &mut ThermalProfile) {
     match first(kv, "algo_type").map(str::to_ascii_lowercase).as_deref() {
         Some("simulated") => {
             if let Some(path) = first(kv, "path") {
-                out.simulated_sensors.push(SimulatedSensorDef { name, path: path.into(), polling_ms });
+                out.simulated_sensors.push(SimulatedSensorDef { name, path: path.into() });
             }
         }
         Some("virtual") => {
@@ -62,7 +62,6 @@ fn flush(name: &str, kv: &Section, out: &mut ThermalProfile) {
                 weights,
                 weight_sum: first(kv, "weight_sum").and_then(|s| s.parse().ok()).unwrap_or(1000),
                 compensation_mc: first(kv, "compensation").and_then(|s| s.parse().ok()).unwrap_or(0),
-                polling_ms,
             });
         }
         Some(algo @ ("monitor" | "ss" | "sic")) => {
@@ -108,8 +107,8 @@ fn flush(name: &str, kv: &Section, out: &mut ThermalProfile) {
 }
 
 /// Parses decrypted `thermal-*.conf` text into a [`ThermalProfile`].
-pub fn parse_thermal_profile(text: &str, source_name: &str, sconfig: i32) -> ThermalProfile {
-    let mut profile = ThermalProfile { source_name: source_name.into(), sconfig, ..Default::default() };
+pub fn parse_thermal_profile(text: &str, source_name: &str) -> ThermalProfile {
+    let mut profile = ThermalProfile { source_name: source_name.into(), ..Default::default() };
     let (mut cur, mut kv) = (String::new(), Section::new());
     for raw in text.lines() {
         let line = raw.split('#').next().unwrap_or("").trim();
@@ -140,7 +139,7 @@ trig\t5\nclr\t6\ntarget\t1190400+1094400\nreverse\t1\n\
 
     #[test]
     fn parses_verbatim_and_drops_device_count_mismatch() {
-        let p = parse_thermal_profile(SAMPLE, "t.conf", 0);
+        let p = parse_thermal_profile(SAMPLE, "t.conf");
         assert_eq!(p.ss_rules.len(), 1);
         assert_eq!(p.ss_rules[0].trig, vec![25000, 30000]);
         assert_eq!(p.ss_rules[0].targets, vec![vec![2745600], vec![2515200]]);

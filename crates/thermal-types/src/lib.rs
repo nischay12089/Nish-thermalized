@@ -236,7 +236,6 @@ impl SconfigId {
 pub struct SimulatedSensorDef {
     pub name: String,
     pub path: String,
-    pub polling_ms: u32,
 }
 
 /// Weighted linear combination virtual sensor (`[VIRTUAL-SENSOR0]`).
@@ -248,7 +247,6 @@ pub struct VirtualSensorDef {
     pub weights: Vec<i64>,
     pub weight_sum: i64,
     pub compensation_mc: i32,
-    pub polling_ms: u32,
 }
 
 /// Hysteresis Monitor rule (`algo_type monitor`), including normal & `reverse`
@@ -305,7 +303,6 @@ pub struct SicRule {
 #[derive(Debug, Clone, Default)]
 pub struct ThermalProfile {
     pub source_name: String,
-    pub sconfig: i32,
     pub simulated_sensors: Vec<SimulatedSensorDef>,
     pub virtual_sensors: Vec<VirtualSensorDef>,
     pub monitor_rules: Vec<MonitorRule>,

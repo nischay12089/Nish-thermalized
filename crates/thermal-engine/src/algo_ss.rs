@@ -13,7 +13,6 @@ pub struct SsState {
     pub rule: StepWiseRule,
     /// `ss->step_idx`: one index per rule, shared by all of its discrete-level devices.
     step_idx: i32,
-    pub last_idx: Option<usize>,
     pub next_due_ms: u64,
 }
 
@@ -68,7 +67,7 @@ fn step_levels(levels: &[i64], mut step: i32, mut target: i64, fast_forward: boo
 
 impl SsState {
     pub fn new(rule: StepWiseRule, now_ms: u64) -> Self {
-        Self { rule, step_idx: 0, last_idx: None, next_due_ms: now_ms }
+        Self { rule, step_idx: 0, next_due_ms: now_ms }
     }
 
     pub fn tick(
@@ -81,7 +80,6 @@ impl SsState {
     ) {
         let temp = sensors.read_sensor_mc(&self.rule.sensor);
         let idx = select_tier(temp, &self.rule.trig, self.rule.reverse);
-        self.last_idx = idx;
 
         for (d, dev) in self.rule.devices.iter().enumerate() {
             let def = devs.default_target_for(dev);

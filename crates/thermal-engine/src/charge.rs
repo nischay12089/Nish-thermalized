@@ -53,7 +53,7 @@ pub fn drop_level_rule(monitors: &mut Vec<MonitorRule>, sic: &[SicRule], usable:
 /// active profile has none (charging there is already uncapped by SIC: adding one would slow it) or when a
 /// replacement's sensor isn't registered (the rule would be dropped, leaving the battery with no heat cap).
 pub fn swap_fcc_rules(active: &mut Vec<SicRule>, top: Vec<SicRule>, has_sensor: impl Fn(&str) -> bool) -> bool {
-    let top: Vec<SicRule> = top.into_iter().filter(|r| fcc(r)).collect();
+    let top: Vec<SicRule> = top.into_iter().filter(fcc).collect();
     if !active.iter().any(fcc) || top.is_empty() || !top.iter().all(|r| has_sensor(&r.sensor)) {
         return false;
     }

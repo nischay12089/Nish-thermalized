@@ -89,7 +89,6 @@ pub struct SensorManager {
     virtual_defs: HashMap<String, VirtualSensorDef>,
     /// 3-sample history per sensor name (in millidegrees C or raw integer units for `BAT_SOC`)
     history: HashMap<String, SensorSample>,
-    /// Dynamic polling interval overrides set by `[MONITOR-SENSOR0]`
     /// AIDL-exposed sensors (stock QTI HAL table for SoC id 655)
     hal_entries: Vec<HalSensorEntry>,
     /// Last good reading per virtual-sensor member zone (`generic_read_temp` keeps it on a failed read).
@@ -162,16 +161,6 @@ impl SensorManager {
         }
         // Prime initial readings
         self.refresh_virtual_and_simulated();
-    }
-
-    pub fn effective_sensor_polling_ms(&self, sensor: &str) -> u32 {
-        if let Some(v) = self.virtual_defs.get(sensor) {
-            return v.polling_ms;
-        }
-        if let Some(s) = self.simulated_defs.get(sensor) {
-            return s.polling_ms;
-        }
-        2000
     }
 
     /// Reads a raw physical thermal zone or special sensor in millidegrees C (or raw units).
@@ -369,7 +358,7 @@ impl SensorManager {
             if sev_changed {
                 changed.push(temp.clone());
             }
-            if filter_type.map_or(true, |ft| ft == entry_type) {
+            if filter_type.is_none_or(|ft| ft == entry_type) {
                 out.push(temp);
             }
         }
@@ -384,7 +373,7 @@ impl SensorManager {
     ) -> Vec<TemperatureThreshold> {
         self.hal_entries
             .iter()
-            .filter(|e| filter_type.map_or(true, |ft| ft == e.temp_type))
+            .filter(|e| filter_type.is_none_or(|ft| ft == e.temp_type))
             .filter(|e| {
                 e.hot_thresholds.iter().any(|x| !x.is_nan())
                     || e.cold_thresholds.iter().any(|x| !x.is_nan())

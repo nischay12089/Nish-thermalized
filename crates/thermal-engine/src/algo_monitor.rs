@@ -65,7 +65,6 @@ pub fn evaluate_hysteresis(
 pub struct MonitorState {
     pub rule: MonitorRule,
     pub thresh_state: Vec<bool>,
-    pub last_idx: Option<usize>,
     pub next_due_ms: u64,
 }
 
@@ -75,7 +74,6 @@ impl MonitorState {
         Self {
             rule,
             thresh_state: vec![false; n],
-            last_idx: None,
             next_due_ms: now_ms,
         }
     }
@@ -97,7 +95,6 @@ impl MonitorState {
             self.rule.reverse,
             &mut self.thresh_state,
         );
-        self.last_idx = idx;
         for (d, dev) in self.rule.devices.iter().enumerate() {
             let mut target = match idx {
                 Some(i) => self.rule.targets[i][d],

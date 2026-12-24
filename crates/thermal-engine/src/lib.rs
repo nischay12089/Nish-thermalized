@@ -88,8 +88,7 @@ pub struct EngineCore {
 impl EngineCore {
     pub fn initialize() -> Self {
         let repo = ConfigRepository::load_from_device();
-        let sensors = SensorManager::discover();
-        let mut sensors = sensors;
+        let mut sensors = SensorManager::discover();
         let mut devices = DeviceManager::discover(&repo.cooling_specs, &sensors);
         let mut virtual_sensors = Vec::new();
         match repo.load_global_profile() {
@@ -336,7 +335,6 @@ impl EngineCore {
         }
     }
 
-    /// Votes `idle::VOTES` as voter `"idle"` while idle and withdraws every earlier idle vote otherwise.
     /// Votes the ladder step for the current skin temperature (full clocks only); re-votes only on a step change.
     fn apply_heat_votes(&mut self) {
         let step = if self.full_clocks { self.heat.step(self.skin_mc) } else { None };
@@ -354,6 +352,7 @@ impl EngineCore {
         }
     }
 
+    /// Votes `idle::VOTES` as voter `"idle"` while idle and withdraws every earlier idle vote otherwise.
     fn apply_idle_votes(&mut self) {
         for dev in std::mem::take(&mut self.idle_voted) {
             self.devices.vote(&dev, "idle", None);

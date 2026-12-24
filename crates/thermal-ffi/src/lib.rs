@@ -5,9 +5,9 @@
 //! Compiles cleanly on both `aarch64-linux-android` (real FFI) and host targets
 //! (`x86_64-pc-windows-msvc` / Linux) so workspace unit tests run natively.
 
-#![allow(non_camel_case_types, non_snake_case, dead_code)]
+#![allow(non_camel_case_types, non_snake_case)]
 
-use std::ffi::{c_char, c_int, c_uint, c_void};
+use std::ffi::{c_char, c_int, c_void};
 
 pub type binder_status_t = i32;
 pub type binder_exception_t = i32;
@@ -15,39 +15,16 @@ pub type transaction_code_t = u32;
 pub type binder_flags_t = u32;
 
 pub const STATUS_OK: binder_status_t = 0;
-pub const STATUS_UNKNOWN_ERROR: binder_status_t = -2147483647 - 1;
-pub const STATUS_NO_MEMORY: binder_status_t = -12;
-pub const STATUS_INVALID_OPERATION: binder_status_t = -38;
-pub const STATUS_BAD_VALUE: binder_status_t = -22;
-pub const STATUS_BAD_TYPE: binder_status_t = -2147483647;
-pub const STATUS_NAME_NOT_FOUND: binder_status_t = -2;
-pub const STATUS_PERMISSION_DENIED: binder_status_t = -1;
 pub const STATUS_NO_INIT: binder_status_t = -19;
-pub const STATUS_ALREADY_EXISTS: binder_status_t = -17;
 pub const STATUS_DEAD_OBJECT: binder_status_t = -32;
-pub const STATUS_FAILED_TRANSACTION: binder_status_t = -2147483646;
-pub const STATUS_BAD_INDEX: binder_status_t = -75;
-pub const STATUS_NOT_ENOUGH_DATA: binder_status_t = -61;
-pub const STATUS_WOULD_BLOCK: binder_status_t = -11;
-pub const STATUS_TIMED_OUT: binder_status_t = -110;
 pub const STATUS_UNKNOWN_TRANSACTION: binder_status_t = -74;
-pub const STATUS_FDS_NOT_ALLOWED: binder_status_t = -2147483641;
-pub const STATUS_UNEXPECTED_NULL: binder_status_t = -2147483639;
 
-pub const EX_NONE: binder_exception_t = 0;
 pub const EX_ILLEGAL_ARGUMENT: binder_exception_t = -3;
-pub const EX_NULL_POINTER: binder_exception_t = -4;
-pub const EX_ILLEGAL_STATE: binder_exception_t = -5;
-pub const EX_UNSUPPORTED_OPERATION: binder_exception_t = -7;
-pub const EX_SERVICE_SPECIFIC: binder_exception_t = -8;
 
-pub const FLAG_ONEWAY: binder_flags_t = 0x01;
-pub const FLAG_CLEAR_BUF: binder_flags_t = 0x20;
 /// `FLAG_ONEWAY | FLAG_PRIVATE_LOCAL` used by NDK-generated `Bp*` proxies.
 pub const FLAG_ONEWAY_NDK: binder_flags_t = 0x1000_0001;
 
 pub const FIRST_CALL_TRANSACTION: transaction_code_t = 0x0000_0001;
-pub const LAST_CALL_TRANSACTION: transaction_code_t = 0x00ff_ffff;
 pub const INTERFACE_TRANSACTION: transaction_code_t = 0x5f4e_5446; // "_NTF"
 pub const DUMP_TRANSACTION: transaction_code_t = 0x5f44_4d50; // "_DMP"
 pub const TRANSACTION_GET_INTERFACE_VERSION: transaction_code_t = 0x00ff_ffff;
@@ -60,11 +37,6 @@ pub struct AIBinder {
 
 #[repr(C)]
 pub struct AIBinder_Class {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-pub struct AIBinder_DeathRecipient {
     _private: [u8; 0],
 }
 
@@ -94,17 +66,10 @@ pub type AIBinder_onDump = unsafe extern "C" fn(
     num_args: u32,
 ) -> binder_status_t;
 
-pub type AIBinder_DeathRecipient_onBinderDied = unsafe extern "C" fn(cookie: *mut c_void);
-pub type AIBinder_DeathRecipient_onBinderUnlinked = unsafe extern "C" fn(cookie: *mut c_void);
-
-pub type AParcel_stringAllocator =
-    unsafe extern "C" fn(string_data: *mut c_void, length: i32, buffer: *mut *mut c_char) -> bool;
-
 pub type AParcel_writeParcelableElement =
     unsafe extern "C" fn(parcel: *mut AParcel, array_data: *const c_void, index: usize) -> binder_status_t;
 
 /* Android log priorities */
-pub const ANDROID_LOG_DEBUG: c_int = 3;
 pub const ANDROID_LOG_INFO: c_int = 4;
 pub const ANDROID_LOG_WARN: c_int = 5;
 pub const ANDROID_LOG_ERROR: c_int = 6;
@@ -119,7 +84,6 @@ extern "C" {
         binder: *mut AIBinder,
         instance: *const c_char,
     ) -> binder_status_t;
-    pub fn AServiceManager_checkService(instance: *const c_char) -> *mut AIBinder;
 
     /* AIBinder & Class */
     pub fn AIBinder_Class_define(
@@ -130,28 +94,12 @@ extern "C" {
     ) -> *mut AIBinder_Class;
     pub fn AIBinder_Class_setOnDump(clazz: *mut AIBinder_Class, onDump: AIBinder_onDump);
     pub fn AIBinder_new(clazz: *const AIBinder_Class, args: *mut c_void) -> *mut AIBinder;
-    pub fn AIBinder_isRemote(binder: *const AIBinder) -> bool;
     pub fn AIBinder_isAlive(binder: *const AIBinder) -> bool;
-    pub fn AIBinder_ping(binder: *mut AIBinder) -> binder_status_t;
-    pub fn AIBinder_linkToDeath(
-        binder: *mut AIBinder,
-        recipient: *mut AIBinder_DeathRecipient,
-        cookie: *mut c_void,
-    ) -> binder_status_t;
-    pub fn AIBinder_unlinkToDeath(
-        binder: *mut AIBinder,
-        recipient: *mut AIBinder_DeathRecipient,
-        cookie: *mut c_void,
-    ) -> binder_status_t;
-    pub fn AIBinder_getCallingUid() -> c_uint;
-    pub fn AIBinder_getCallingPid() -> c_int;
-    pub fn AIBinder_incStrong(binder: *mut AIBinder);
     pub fn AIBinder_decStrong(binder: *mut AIBinder);
     pub fn AIBinder_associateClass(
         binder: *mut AIBinder,
         clazz: *const AIBinder_Class,
     ) -> bool;
-    pub fn AIBinder_getUserData(binder: *mut AIBinder) -> *mut c_void;
     pub fn AIBinder_prepareTransaction(
         binder: *mut AIBinder,
         in_parcel: *mut *mut AParcel,
@@ -163,23 +111,11 @@ extern "C" {
         out_parcel: *mut *mut AParcel,
         flags: binder_flags_t,
     ) -> binder_status_t;
-    pub fn AIBinder_DeathRecipient_new(
-        onBinderDied: AIBinder_DeathRecipient_onBinderDied,
-    ) -> *mut AIBinder_DeathRecipient;
-    pub fn AIBinder_DeathRecipient_delete(recipient: *mut AIBinder_DeathRecipient);
-    pub fn AIBinder_DeathRecipient_setOnUnlinked(
-        recipient: *mut AIBinder_DeathRecipient,
-        onUnlinked: AIBinder_DeathRecipient_onBinderUnlinked,
-    );
 
     /* AParcel */
     pub fn AParcel_delete(parcel: *mut AParcel);
     pub fn AParcel_setDataPosition(parcel: *const AParcel, position: i32) -> binder_status_t;
     pub fn AParcel_getDataPosition(parcel: *const AParcel) -> i32;
-    pub fn AParcel_writeStrongBinder(
-        parcel: *mut AParcel,
-        binder: *mut AIBinder,
-    ) -> binder_status_t;
     pub fn AParcel_readStrongBinder(
         parcel: *const AParcel,
         binder: *mut *mut AIBinder,
@@ -188,19 +124,10 @@ extern "C" {
         parcel: *mut AParcel,
         status: *const AStatus,
     ) -> binder_status_t;
-    pub fn AParcel_readStatusHeader(
-        parcel: *const AParcel,
-        status: *mut *mut AStatus,
-    ) -> binder_status_t;
     pub fn AParcel_writeString(
         parcel: *mut AParcel,
         string: *const c_char,
         length: i32,
-    ) -> binder_status_t;
-    pub fn AParcel_readString(
-        parcel: *const AParcel,
-        stringData: *mut c_void,
-        allocator: AParcel_stringAllocator,
     ) -> binder_status_t;
     pub fn AParcel_writeParcelableArray(
         parcel: *mut AParcel,
@@ -209,17 +136,9 @@ extern "C" {
         elementWriter: AParcel_writeParcelableElement,
     ) -> binder_status_t;
     pub fn AParcel_writeInt32(parcel: *mut AParcel, value: i32) -> binder_status_t;
-    pub fn AParcel_writeUint32(parcel: *mut AParcel, value: u32) -> binder_status_t;
     pub fn AParcel_writeInt64(parcel: *mut AParcel, value: i64) -> binder_status_t;
-    pub fn AParcel_writeUint64(parcel: *mut AParcel, value: u64) -> binder_status_t;
     pub fn AParcel_writeFloat(parcel: *mut AParcel, value: f32) -> binder_status_t;
-    pub fn AParcel_writeBool(parcel: *mut AParcel, value: bool) -> binder_status_t;
     pub fn AParcel_readInt32(parcel: *const AParcel, value: *mut i32) -> binder_status_t;
-    pub fn AParcel_readUint32(parcel: *const AParcel, value: *mut u32) -> binder_status_t;
-    pub fn AParcel_readInt64(parcel: *const AParcel, value: *mut i64) -> binder_status_t;
-    pub fn AParcel_readUint64(parcel: *const AParcel, value: *mut u64) -> binder_status_t;
-    pub fn AParcel_readFloat(parcel: *const AParcel, value: *mut f32) -> binder_status_t;
-    pub fn AParcel_readBool(parcel: *const AParcel, value: *mut bool) -> binder_status_t;
     pub fn AParcel_writeFloatArray(
         parcel: *mut AParcel,
         arrayData: *const f32,
@@ -229,19 +148,11 @@ extern "C" {
     /* AStatus */
     pub fn AStatus_newOk() -> *mut AStatus;
     pub fn AStatus_fromExceptionCode(exception: binder_exception_t) -> *mut AStatus;
-    pub fn AStatus_fromServiceSpecificError(serviceSpecificError: i32) -> *mut AStatus;
-    pub fn AStatus_fromServiceSpecificErrorWithMessage(
-        serviceSpecificError: i32,
-        message: *const c_char,
-    ) -> *mut AStatus;
-    pub fn AStatus_fromStatus(status: binder_status_t) -> *mut AStatus;
-    pub fn AStatus_isOk(status: *const AStatus) -> bool;
     pub fn AStatus_delete(status: *mut AStatus);
 
     /* Android Log & System Properties */
     pub fn __android_log_write(prio: c_int, tag: *const c_char, text: *const c_char) -> c_int;
     pub fn __system_property_get(name: *const c_char, value: *mut c_char) -> c_int;
-    pub fn __system_property_set(name: *const c_char, value: *const c_char) -> c_int;
 }
 
 /* Linux kernel syscalls (timerfd, epoll, inotify, netlink, write) on Android/Linux */
@@ -256,10 +167,7 @@ pub mod linux {
 
     pub const EPOLL_CLOEXEC: c_int = 0o2000000;
     pub const EPOLL_CTL_ADD: c_int = 1;
-    pub const EPOLL_CTL_DEL: c_int = 2;
-    pub const EPOLL_CTL_MOD: c_int = 3;
     pub const EPOLLIN: u32 = 0x001;
-    pub const EPOLLPRI: u32 = 0x002;
 
     pub const IN_NONBLOCK: c_int = 0o4000;
     pub const IN_CLOEXEC: c_int = 0o2000000;
@@ -343,7 +251,6 @@ pub mod linux {
         ) -> c_int;
         pub fn inotify_init1(flags: c_int) -> c_int;
         pub fn inotify_add_watch(fd: c_int, pathname: *const c_char, mask: u32) -> c_int;
-        pub fn inotify_rm_watch(fd: c_int, wd: c_int) -> c_int;
         pub fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
         pub fn bind(sockfd: c_int, addr: *const c_void, addrlen: c_uint) -> c_int;
         pub fn recv(sockfd: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize;
@@ -420,22 +327,6 @@ pub fn get_system_property(name: &str) -> Option<String> {
     {
         let _ = name;
         None
-    }
-}
-
-/// Sets an Android system property (`__system_property_set`).
-pub fn set_system_property(name: &str, value: &str) -> bool {
-    #[cfg(target_os = "android")]
-    {
-        use std::ffi::CString;
-        let Ok(c_name) = CString::new(name) else { return false };
-        let Ok(c_val) = CString::new(value) else { return false };
-        unsafe { __system_property_set(c_name.as_ptr(), c_val.as_ptr()) == 0 }
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = (name, value);
-        false
     }
 }
 

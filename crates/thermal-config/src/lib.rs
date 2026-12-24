@@ -54,13 +54,13 @@ impl ConfigRepository {
             .find(|p| fs::metadata(p).is_ok())
     }
 
-    fn load_file(&self, name: &str, sconfig: i32) -> Option<ThermalProfile> {
+    fn load_file(name: &str) -> Option<ThermalProfile> {
         let path = Self::resolve(name)?;
         let Some(text) = read_decoded(&path) else {
             tlog_warn!("cannot decode {path}");
             return None;
         };
-        let p = profile::parse_thermal_profile(&text, &path, sconfig);
+        let p = profile::parse_thermal_profile(&text, &path);
         let rules = p.monitor_rules.len() + p.ss_rules.len() + p.sic_rules.len();
         (rules > 0).then_some(p)
     }
@@ -73,7 +73,7 @@ impl ConfigRepository {
             .ok()
             .and_then(|s| s.trim().parse::<i32>().ok())
             .unwrap_or(0);
-        self.sconfig_map.get(&mode).and_then(|n| self.load_file(n, mode))
+        self.sconfig_map.get(&mode).and_then(|n| Self::load_file(n))
     }
 
     /// `thermal_switch_config`: mapped file -> `thermal-global-mode` file -> `thermal-backup.conf`.
@@ -84,12 +84,12 @@ impl ConfigRepository {
             .and_then(|s| s.trim().parse::<i32>().ok())
             .unwrap_or(0);
         for sc in [sconfig, global_mode] {
-            if let Some(p) = self.sconfig_map.get(&sc).and_then(|n| self.load_file(n, sc)) {
+            if let Some(p) = self.sconfig_map.get(&sc).and_then(|n| Self::load_file(n)) {
                 return Some(p);
             }
             tlog_warn!("no usable config for sconfig {sc}");
         }
-        self.load_file(BACKUP_CONFIG, sconfig)
+        Self::load_file(BACKUP_CONFIG)
     }
 }
 

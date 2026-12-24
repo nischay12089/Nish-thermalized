@@ -6,9 +6,7 @@
 //!   (`super_powersave_mode_state`, `super_endurance_mode_state`) with zero JVM
 //!   overhead by checking `mtime` on `/data/system/users/0/settings_{system,global}.xml`
 //!   plus sysfs/properties.
-//! - Reads `/proc/oplus_power/top_process` and `/dev/cpuset/top-app/cgroup.procs` to
-//!   classify active foreground workloads (Benchmarks, Genshin, StarRail, Heavy Gaming,
-//!   Camera, Video/Streaming, Navigation, Voice/Video Call, Fast Charging, Desktop).
+//! - Reads `/dev/cpuset/top-app/cgroup.procs` for the focused app and classifies it by `scene.json`.
 //! - Honors explicit `/sys/class/thermal/thermal_message/sconfig` writes from external
 //!   daemons/scripts while keeping `/sys/class/thermal/thermal_message/sconfig` updated.
 
@@ -140,7 +138,7 @@ impl ColorOsSceneManager {
         if let Some(level @ 0..=8) =
             read_int_file(Path::new("/sys/class/thermal/thermal_message/charger_temp"))
         {
-            self.charger_temp_mc = level as i32 * 1000;
+            self.charger_temp_mc = level * 1000;
         }
 
         self.cpu_nolimit_temp_mc =
@@ -164,7 +162,7 @@ impl ColorOsSceneManager {
         // Check if an external writer modified /sys/class/thermal/thermal_message/sconfig
         if !force_initial {
             if let Some(sysfs_sc) = read_int_file(Path::new(SCONFIG_PATH)) {
-                if self.last_written_sconfig.map_or(false, |w| w != sysfs_sc) && sysfs_sc >= 0 {
+                if self.last_written_sconfig.is_some_and(|w| w != sysfs_sc) && sysfs_sc >= 0 {
                     // Ignore stale boot `27` when screen is on and not charging
                     if !(sysfs_sc == 27 && !self.usb_online) {
                         self.external_override = Some((SconfigId(sysfs_sc), fg_pkg.clone()));
@@ -191,7 +189,7 @@ impl ColorOsSceneManager {
                 GAME_OPTIMIZE,
                 battery_dc,
             );
-            pick_forced(self.scene.force, auto, self.usb_online, self.screen_on)
+            pick_forced(self.scene.force, auto, self.screen_on)
         };
 
         if force_initial || desired_sc != self.active_sconfig || new_pm != self.power_mode {
@@ -353,6 +351,7 @@ const SCENE_JSON_PATH: &str = "/vendor/etc/scene.json";
 /// and is an mlstrustedsubject, so no extra policy is needed for this path.
 const APP_SCENE_JSON_PATH: &str = "/data/user_de/0/com.android.nishtools/files/scene.json";
 /// Watched with inotify so a profile tap applies at once (the app writes a temp file and renames it).
+#[cfg(any(target_os = "android", target_os = "linux"))]
 pub(crate) const APP_SCENE_DIR: &str = "/data/user_de/0/com.android.nishtools/files";
 const SCENE_JSON_MAX_BYTES: usize = 1 << 20;
 const BUILTIN_SCENE_JSON: &str = include_str!("../../../deploy/scene.json");
@@ -364,7 +363,7 @@ const GAME_OPTIMIZE: Option<bool> = Some(true);
 /// `auto`, the scene the per-app table picked (already screen-off / cold-charge aware).
 /// Forced whenever the screen is on (charging included: nolimits keeps its own SIC charge rule);
 /// screen off returns to `auto`, i.e. idle or the cold-charge scene.
-fn pick_forced(force: Option<i32>, auto: SconfigId, _usb_online: bool, screen_on: bool) -> SconfigId {
+fn pick_forced(force: Option<i32>, auto: SconfigId, screen_on: bool) -> SconfigId {
     match force {
         Some(id) if screen_on => SconfigId(id),
         _ => auto,
@@ -667,10 +666,9 @@ mod tests {
     #[test]
     fn forced_profile_applies_only_with_screen_on() {
         let auto = SconfigId(19);
-        assert_eq!(pick_forced(Some(6), auto, false, true), SconfigId(6));
-        assert_eq!(pick_forced(Some(6), auto, true, true), SconfigId(6)); // charging still forced
-        assert_eq!(pick_forced(Some(6), SconfigId(27), true, false), SconfigId(27)); // screen off: cold charge kept
-        assert_eq!(pick_forced(None, auto, false, true), auto);
+        assert_eq!(pick_forced(Some(6), auto, true), SconfigId(6));
+        assert_eq!(pick_forced(Some(6), SconfigId(27), false), SconfigId(27)); // screen off: cold charge kept
+        assert_eq!(pick_forced(None, auto, true), auto);
     }
 
     #[test]

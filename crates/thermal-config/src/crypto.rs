@@ -119,21 +119,19 @@ fn aes128_decrypt_block(blk: &[u8; 16], rkeys: &[[u8; 16]; 11]) -> [u8; 16] {
 }
 
 pub fn aes128_cbc_decrypt(data: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Option<Vec<u8>> {
-    if data.len() < 16 || data.len() % 16 != 0 {
+    if data.is_empty() || !data.len().is_multiple_of(16) {
         return None;
     }
     let rkeys = expand_key_128(key);
     let mut out = Vec::with_capacity(data.len());
     let mut prev = *iv;
 
-    for chunk in data.chunks_exact(16) {
-        let mut ct = [0u8; 16];
-        ct.copy_from_slice(chunk);
-        let pt = aes128_decrypt_block(&ct, &rkeys);
+    for ct in data.as_chunks::<16>().0 {
+        let pt = aes128_decrypt_block(ct, &rkeys);
         for i in 0..16 {
             out.push(pt[i] ^ prev[i]);
         }
-        prev = ct;
+        prev = *ct;
     }
 
     if let Some(&pad) = out.last() {

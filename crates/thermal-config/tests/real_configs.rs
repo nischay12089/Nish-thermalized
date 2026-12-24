@@ -29,7 +29,7 @@ fn all_device_configs_parse_without_drops() {
                 })
             })
             .count();
-        let p = parse_thermal_profile(&text, &name, 0);
+        let p = parse_thermal_profile(&text, &name);
         let got = p.monitor_rules.len() + p.ss_rules.len() + p.sic_rules.len() + p.virtual_sensors.len() + p.simulated_sensors.len();
         assert_eq!(got, expected, "{name}: parsed {got} of {expected} sections");
         for r in &p.ss_rules {
