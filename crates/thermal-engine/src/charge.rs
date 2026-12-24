@@ -3,9 +3,11 @@
 //! profile's SIC loop still pulls the current lower when the phone is hot: the user can only slow charging.
 
 use crate::scene::ChargePolicy;
-use thermal_types::SicRule;
+use thermal_types::{MonitorRule, SicRule};
 
 pub const DEVICE: &str = "thermal_fcc_override";
+/// The profiles' second charge limit: a level in the kernel's `wired_thermal` table (level 5 = 7 A, 11 = 2.5 A).
+const LEVEL_DEVICE: &str = "battery";
 pub const VOTER: &str = "user";
 /// The driver rejects 0; a 1 mA cap stops charging (measured: about 400 mA to 14 mA within a second).
 pub const STOP_UA: i64 = 1_000;
@@ -33,11 +35,24 @@ pub fn vote(p: ChargePolicy, capacity: Option<i32>, usb_online: bool, stopped: &
     if *stopped { Some(STOP_UA) } else { p.max_ua }
 }
 
+fn fcc(r: &SicRule) -> bool {
+    r.devices.iter().any(|d| d == DEVICE)
+}
+
+/// Drops the `battery` level rule where a usable SIC rule already limits charging by the same skin sensor.
+/// With the screen on that rule held normal charging to 7 A at 34 degC, 5 A at 36 and 2 A at 38.5, below the
+/// chosen 33 W / 90 W / Top speed; the stock No limits profile has none. Profiles without a SIC rule (camera,
+/// 4k, navigation, highfps) keep it: it is their only heat limit.
+pub fn drop_level_rule(monitors: &mut Vec<MonitorRule>, sic: &[SicRule], usable: impl Fn(&SicRule) -> bool) {
+    if sic.iter().any(|r| fcc(r) && usable(r)) {
+        monitors.retain(|m| m.devices != [LEVEL_DEVICE]);
+    }
+}
+
 /// Top speed: swap `active`'s charge-current rules for `top`'s. Returns false and changes nothing when the
 /// active profile has none (charging there is already uncapped by SIC: adding one would slow it) or when a
 /// replacement's sensor isn't registered (the rule would be dropped, leaving the battery with no heat cap).
 pub fn swap_fcc_rules(active: &mut Vec<SicRule>, top: Vec<SicRule>, has_sensor: impl Fn(&str) -> bool) -> bool {
-    let fcc = |r: &SicRule| r.devices.iter().any(|d| d == DEVICE);
     let top: Vec<SicRule> = top.into_iter().filter(|r| fcc(r)).collect();
     if !active.iter().any(fcc) || top.is_empty() || !top.iter().all(|r| has_sensor(&r.sensor)) {
         return false;
@@ -71,6 +86,21 @@ mod tests {
         let mut a = vec![rule("BAT", "VS0", DEVICE)]; // replacement's sensor missing: keep the cap
         assert!(!swap_fcc_rules(&mut a, top(), |s| s != "VS0"));
         assert_eq!(names(&a), ["BAT"]);
+    }
+
+    #[test]
+    fn level_rule_goes_only_when_sic_limits_charging() {
+        let mon = |dev: &str| MonitorRule { name: dev.into(), sensor: "VS0".into(), devices: vec![dev.into()],
+            polling_ms: 1000, trig: vec![], clr: vec![], targets: vec![], reverse: false };
+        let left = |sic: &[SicRule], usable: bool| {
+            let mut m = vec![mon("battery"), mon("modem_limit")];
+            drop_level_rule(&mut m, sic, |_| usable);
+            m.into_iter().map(|r| r.name).collect::<Vec<_>>()
+        };
+        assert_eq!(left(&[rule("BAT", "VS0", DEVICE)], true), ["modem_limit"]);
+        // no SIC charge rule, or one that would be filtered out: the level rule is the only heat limit
+        assert_eq!(left(&[rule("CPU", "VS0", "cpu7")], true), ["battery", "modem_limit"]);
+        assert_eq!(left(&[rule("BAT", "VS0", DEVICE)], false), ["battery", "modem_limit"]);
     }
 
     #[test]

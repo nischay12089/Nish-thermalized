@@ -154,7 +154,7 @@ impl EngineCore {
         self.devices.clear_all_votes(Some("idle")); // idle votes outlive the switch: no unpause/repause flap
         self.apply_charge_vote(true); // the clear dropped it
 
-        let ThermalProfile { source_name, monitor_rules, ss_rules, mut sic_rules, .. } = prof;
+        let ThermalProfile { source_name, mut monitor_rules, ss_rules, mut sic_rules, .. } = prof;
         let top_speed = self.scene.charge_policy().top_speed;
         self.sic_top_speed = top_speed; // what was asked for, so the scene check doesn't reload every pass
         self.sic_top_speed_used = false;
@@ -176,6 +176,7 @@ impl EngineCore {
                 && !(full_clocks && devs.iter().any(|d| heat::owns(d)))
         };
         let (m0, s0, c0) = (monitor_rules.len(), ss_rules.len(), sic_rules.len());
+        charge::drop_level_rule(&mut monitor_rules, &sic_rules, |r| usable(&r.sensor, &r.devices));
         self.monitors = monitor_rules
             .into_iter()
             .filter(|r| usable(&r.sensor, &r.devices))
@@ -289,6 +290,9 @@ impl EngineCore {
                 }
             }
             self.apply_charge_vote(false);
+            if self.scene.usb_online {
+                self.devices.resend_if_lost(charge::DEVICE);
+            }
             self.last_scene_check_ms = now_ms;
         }
         self.update_idle(); // Pending -> Idle needs no scene change

@@ -215,6 +215,16 @@ impl DeviceManager {
         }
     }
 
+    /// Writes the target again when the node holds 0 or more than it. The charger driver clears
+    /// `wired_chg_curr` on unplug and PPS renegotiation, while `vote` only writes changes, so a cap that
+    /// outlives the unplug (15 W / 33 W) was never sent again. A lower reading is the adapter's own limit.
+    pub fn resend_if_lost(&self, name: &str) {
+        let Some(Device { actuator: Actuator::File { path, .. }, cur_target, .. }) = self.devs.get(name) else { return };
+        if read_int_file(path).is_some_and(|v| v == 0 || i64::from(v) > *cur_target) {
+            self.write_level(name);
+        }
+    }
+
     /// Boost directive (`boost_monitor`): lifts/forces the device above its thermal target.
     pub fn boost_set(&mut self, name: &str, value: i64, mode: BoostMode) {
         let Some(d) = self.devs.get_mut(name) else { return };
@@ -498,6 +508,22 @@ mod tests {
         assert!(m.is_boost_limited());
         m.vote("boost_limit", "x", Some(2));
         assert!(!m.is_boost_limited());
+    }
+
+    #[test]
+    fn a_cap_the_driver_cleared_is_sent_again() {
+        let path = std::env::temp_dir().join(format!("fcc-{}", std::process::id()));
+        let mut m = mgr_with(Device::new("d", Actuator::File { path: path.clone(), max_state: None }, 22_000_000, false));
+        let node = |v: &str| fs::write(&path, v).unwrap();
+        let read = || fs::read_to_string(&path).unwrap();
+        m.vote("d", "user", Some(3_800_000));
+        assert_eq!(read(), "3800000");
+        for (held, after) in [("0", "3800000"), ("15600000", "3800000"), ("3800000\n", "3800000\n"), ("2000000", "2000000")] {
+            node(held);
+            m.resend_if_lost("d");
+            assert_eq!(read(), after, "node held {held}");
+        }
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]
