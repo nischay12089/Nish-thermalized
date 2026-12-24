@@ -410,3 +410,36 @@ Xiaomi hardware.
    tgame's deliberate 3 A charge cap is lifted too, so gaming while charging runs warmer (still 1 A at 44.5 degC).
    Battery current only rises where SIC is the limit: below ~50% and with skin at ~32-41 degC; above that the
    battery's own taper dominates (section 9 measurement at 70%).
+
+## 11. The whole wired-charging chain, and why 15/33/90 W did not work (2026-12-24)
+
+Sources: `vendor.xiaomi.hardware.micharge-service` (Ghidra 12.1.3, all 133 functions), the `vendor_dlkm` `mca_*` modules,
+the `oplus_chg_mca` source, the phone's device tree, and a 90 W PD PPS charger on the phone.
+
+1. **The micharge HAL has no charging logic.** `setMiChargePath` / `getMiChargePath` look a name up in a table built at start
+   and write or read that sysfs node on a worker thread with a timeout. The rest is battery, wireless and accessory getters and
+   setters. No app on this ROM uses it to set a speed.
+2. **`oplus_chg_mca` does not limit current.** `cool_down`, `normal_cool_down` and `slow_chg_en` are stored only. It can block
+   charging (stop-at-% and bypass votes) and, for ColorOS' single boost, writes `wired_thermal_remove`, which lifts every vote below.
+3. **`mca_charger_thermal` turns our writes into the limit**, as voter `mca_thermal` on `div1/2/4_single/multi` and `buck_*`:
+   `min(wired_chg_curr, adapter limit, wired_thermal[level])`.
+   - Adapter limit (`sic_init_list`, by adapter power): 33 W 6.6 A, 67 W 12.4 A, 90 W 15.6 A, 100 W 17.6 A, 120 W 22 A; QC3 6 A.
+     A 33 W charger therefore never gives the app's "33 W" 8.4 A cap a chance to act.
+   - `level` is the `battery` cooling device (`wired_ctrl_limit`): 13.5, 11, 9, 8, 7, 6, 5, 4, 3.5, 3, 2.5, 2, 1.5, 1, 0.5 A for 1-15.
+   - `wired_chg_curr` reads back `min(ours, adapter limit)`, and 0 after an unplug.
+4. **`mca_strategy_quickchg`** then takes the lowest of that, the battery's voltage-stage current (15.6 A below about 4.18 V,
+   12.4 A to 4.28 V, 10.9 A to 4.50 V, 8.7 A to 4.57 V), charge-pump and adapter limits. After a cut late in a voltage stage it
+   climbs back in 20 mV steps, so going from 15 W to a faster speed at 75% took minutes; below that it takes seconds.
+
+Three faults were in this port, all fixed:
+
+| Fault | Effect | Fix |
+|---|---|---|
+| Skin sensor was the hotter of the formula and horae's shell zones, which follow `batt_therm` | read 39.9 degC instead of 35.4 while charging: 90 W held to 5 A | formula only |
+| The `battery` level rule stayed active next to the SIC rule | with the screen on 7 A at 34 degC, 5 A at 36, 2 A at 38.5, even on Top speed | `charge::drop_level_rule` |
+| The driver zeroes `wired_chg_curr` on unplug, the engine wrote only changes | 15 W and 33 W stopped limiting after the first replug | `DeviceManager::resend_if_lost` |
+
+Measured with the 90 W charger, screen on: 9.8 A (43 W) at 63%; at 72%, 4.9 A before and 9-9.9 A after the sensor fix; at
+76%, Top speed 8.4 A, 15 W 3.8 A cap with 4.1 A measured and falling.
+Not measured: a 33 W or 15 W charger, a real unplug with the 15 W cap set (the lost cap was simulated by overwriting the node),
+and charging from a low battery.

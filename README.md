@@ -32,6 +32,8 @@ and sensor mapping is read at start-up from the device's own `thermal-*.conf` fi
   - `ss`: steps CPU frequency levels one per tick, gated by `cpu_nolimit_temp`.
   - `sic`: incremental 3-tap PID on the charge current (`thermal_fcc_override`, mA to µA), active only while
     `thermal_message/usb_online` is set, with a charger-temperature and screen headroom offset.
+    It is the only charge limit where a profile has it (the screen-on `battery` level rule is dropped), and the cap is sent
+    again when the driver loses it on a replug. See [docs/HYPEROS_RE.md §11](docs/HYPEROS_RE.md).
 - **Device arbitration.** Every rule votes; the highest vote wins for `select_higher` devices, otherwise the
   lowest. Writes happen only on change. Includes `cpu_limits`, hotplug, screen-state encoding for the charging
   devices, boost (`thermal_message/boost`) and dynamic TTJ (`thermal_message/dynamic_tj`).

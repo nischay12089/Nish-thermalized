@@ -95,7 +95,8 @@ stays in `mi_thermald` and `deploy/thermal_clients_sepolicy.cil` grants the same
 |---|---|
 | `usb_monitor` reads `thermal_message/usb_online`; unreadable (−22) counts as online | same (`scene.rs`) |
 | `charger_temp_thread` reads `thermal_message/charger_temp`, accepts 0..=8 as a level in °C | same, stored as millidegrees |
-| `sic` algorithm votes the `thermal_fcc_override` device in mA × 1000 | `algo_sic.rs`, writes through the device manager (**code only**) |
+| `sic` algorithm votes the `thermal_fcc_override` device in mA × 1000 | `algo_sic.rs`, writes through the device manager (**done**, measured with a 90 W charger: [HYPEROS_RE.md §11](HYPEROS_RE.md)) |
+| `battery` level rule (`wired_ctrl_limit`), screen on only in most profiles | dropped where a `sic` rule limits charging (`charge.rs`), kept in camera, 4k, navigation, highfps |
 | `wireless_charge`, `mag_wireless_charge`, `wls_limit` | same device mechanism, **unverified** on hardware |
 
 The `hal_thermal_default` domain could not read `usb_online`, which pinned the engine to the normal profile; that is
